@@ -139,8 +139,12 @@ const defaultSettings = {
   sessionsParMoisMaintenance: { ads: 4, whatsapp: 4, gmb: 2, maintenance: 2, rapports: 1, autre: 2 },
   rcProSouscrite: false,
   // Seuils fiscaux (CA annuel, en €) — à confirmer avec un expert-comptable
-  caRepereLiberatoire: 29000,
-  caPlafondMax: 33000,
+  // Calcul (nov. 2026, foyer 2,5 parts, salaires au pic 2024 = 45 300 € + conjoint 18 000 € + marge 1 200 €) :
+  // RFR hors Vulpix ≈ 58 170 € ; RFR = 58 170 + 50 % du CA.
+  // Repère prudent : (73 300 − 58 170) × 2 ≈ 30 300 € ; plafond haut : (73 948 − 58 170) × 2 ≈ 31 500 €.
+  // Le plafond de 73 948 € = 29 579 € × 2,5 parts (option 2027, RFR 2025).
+  caRepereLiberatoire: 30300,
+  caPlafondMax: 31500,
   seuilTva: 37500,
 };
 
@@ -188,6 +192,12 @@ function useVulpixData() {
       if (merged.settings.caRepereLiberatoire === 28000 && merged.settings.caPlafondMax === 34000) {
         merged.settings.caRepereLiberatoire = 29000;
         merged.settings.caPlafondMax = 33000;
+        await saveData(merged);
+      }
+      // Migration : repères 29 000 / 33 000 (nov. 2026) remplacés par 30 300 / 31 500 (calcul au pic de salaire 2024)
+      if (merged.settings.caRepereLiberatoire === 29000 && merged.settings.caPlafondMax === 33000) {
+        merged.settings.caRepereLiberatoire = 30300;
+        merged.settings.caPlafondMax = 31500;
         await saveData(merged);
       }
       setData(merged);
