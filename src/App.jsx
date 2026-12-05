@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
-  PieChart, Pie, Cell,
+  PieChart, Pie, Cell, ReferenceLine, ReferenceDot,
 } from "recharts";
 import * as XLSX from "xlsx";
 import {
@@ -180,6 +180,9 @@ function useVulpixData() {
         sessions: loaded.sessions || [],
         mrrHistory: loaded.mrrHistory && loaded.mrrHistory.length > 0 ? loaded.mrrHistory : [{ month: monthKey(new Date()), mrr: 813 }],
         reminders: loaded.reminders || [],
+        tasks: loaded.tasks || [],
+        taskTemplates: loaded.taskTemplates || [],
+        encaissements: loaded.encaissements || [],
         caHistory: loaded.caHistory || [],
         settings: {
           ...defaultSettings,
@@ -198,6 +201,13 @@ function useVulpixData() {
       if (merged.settings.caRepereLiberatoire === 29000 && merged.settings.caPlafondMax === 33000) {
         merged.settings.caRepereLiberatoire = 30300;
         merged.settings.caPlafondMax = 31500;
+        await saveData(merged);
+      }
+      // Tâches récurrentes : création des tâches de la période en cours
+      const gen = generateRecurring(merged);
+      if (gen) {
+        merged.tasks = gen.tasks;
+        merged.taskTemplates = gen.taskTemplates;
         await saveData(merged);
       }
       setData(merged);
@@ -509,17 +519,23 @@ const inputStyle = {
 function computeCaYear(data, year, curMonth, mrrActif) {
   const hist = data.caHistory || [];
   const mrrHist = data.mrrHistory || [];
+  const encAll = data.encaissements || [];
   let passe = 0, estime = 0, restants = 0;
   for (let m = 1; m <= 12; m++) {
     const key = `${year}-${String(m).padStart(2, "0")}`;
     const saisi = hist.find((h) => h.month === key);
+    const enc = encAll.filter((e) => e.month === key);
     if (key < curMonth) {
-      const v = saisi ? Number(saisi.ca) || 0 : Number((mrrHist.find((h) => h.month === key) || {}).mrr) || 0;
+      // priorité : CA saisi à la main > paiements encaissés > MRR figé du mois
+      const v = saisi ? Number(saisi.ca) || 0
+        : enc.length ? enc.filter((e) => e.paid).reduce((s, e) => s + (Number(e.amount) || 0), 0)
+        : Number((mrrHist.find((h) => h.month === key) || {}).mrr) || 0;
       passe += v;
       estime += v;
     } else {
       restants += 1;
-      estime += saisi ? Number(saisi.ca) || 0 : mrrActif;
+      const lignes = enc.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+      estime += saisi ? Number(saisi.ca) || 0 : Math.max(lignes, mrrActif);
     }
   }
   return { passe, estime, restants };
@@ -757,7 +773,7 @@ function TempsClientCard({ data, computed }) {
   );
 }
 
-function DashboardTab({ data, computed, recos, onToggleReminder }) {
+function DashboardTab({ data, computed, recos, onToggleReminder, onNavigate }) {
   const tjmMax = Math.max(80, data.settings.tjmSeuils[2] * 1.5); // échelle fixe : au-delà, l'aiguille reste en butée
   const tjmZone = zoneColorForTJM(computed.tjmHoraire, data.settings.tjmSeuils);
   const [s0, s1, s2] = data.settings.tjmSeuils;
@@ -766,6 +782,7 @@ function DashboardTab({ data, computed, recos, onToggleReminder }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+      <RevueCard data={data} computed={computed} onNavigate={onNavigate} />
       {/* JAUGES + INDICATEURS */}
       <Card style={{ padding: "22px 24px 20px" }}>
         <div className="vx-gauges" style={{ display: "flex", gap: 36, flexWrap: "wrap" }}>
@@ -1574,6 +1591,791 @@ function TempsTab({ data, save, computed }) {
 }
 
 /* ============================== REGLAGES TAB ============================== */
+/* ============================== OUTILS DATES / TÂCHES ============================== */
+const localISO = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const addDaysISO = (iso, n) => { const d = new Date(`${iso}T12:00:00`); d.setDate(d.getDate() + n); return localISO(d); };
+const isoWeekKey = (d) => {
+  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  t.setUTCDate(t.getUTCDate() + 4 - (t.getUTCDay() || 7));
+  const y0 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+  return `${t.getUTCFullYear()}-W${String(Math.ceil(((t - y0) / 86400000 + 1) / 7)).padStart(2, "0")}`;
+};
+const fmtDateFR = (iso) => (iso ? new Date(`${iso}T12:00:00`).toLocaleDateString("fr-FR", { day: "numeric", month: "short" }) : "");
+const shortName = (c) => (c && c.name ? c.name.split(" / ")[0].replace(/\s*\([^)]*$/, "").trim() : "");
+const lsGet = (k, d = "") => { try { return localStorage.getItem(k) ?? d; } catch (e) { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* ignoré */ } };
+
+// Une tâche non urgente devient urgente automatiquement quand son échéance est dans moins de 3 jours.
+const isUrgent = (t) => !!t.urgent || (!t.done && !!t.due && t.due <= addDaysISO(localISO(), 2));
+
+function recurringDue(tpl, now = new Date()) {
+  if (tpl.every === "week") {
+    const monday = new Date(now);
+    monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+    monday.setDate(monday.getDate() + (Number(tpl.day || 1) - 1));
+    return localISO(monday);
+  }
+  return `${monthKey(now)}-${String(Math.min(28, Number(tpl.day || 1))).padStart(2, "0")}`;
+}
+const recurringKey = (tpl, now = new Date()) => (tpl.every === "week" ? isoWeekKey(now) : monthKey(now));
+
+// Crée les tâches récurrentes de la période en cours (une seule fois par période et par modèle).
+function generateRecurring(data) {
+  const tpls = data.taskTemplates || [];
+  if (!tpls.length) return null;
+  const now = new Date();
+  const tasks = [...(data.tasks || [])];
+  let changed = false;
+  const nextTpls = tpls.map((t) => {
+    const key = recurringKey(t, now);
+    if (t.lastKey === key) return t;
+    changed = true;
+    const due = recurringDue(t, now);
+    let targets = [null];
+    if (t.target === "__all") targets = data.clients.filter((c) => c.status === "actif" && c.mrr > 0).map((c) => c.id);
+    else if (t.target === "__virement") targets = data.clients.filter((c) => c.status === "actif" && c.mrr > 0 && c.payment === "virement").map((c) => c.id);
+    else if (t.target) targets = data.clients.some((c) => c.id === t.target) ? [t.target] : [];
+    targets.forEach((cid) => tasks.push({
+      id: uid(), text: t.text, clientId: cid, due, urgent: !!t.urgent, important: t.important !== false,
+      done: false, sent: false, createdAt: new Date().toISOString(), recurring: t.id,
+    }));
+    return { ...t, lastKey: key };
+  });
+  return changed ? { tasks, taskTemplates: nextTpls } : null;
+}
+
+/* ============================== TÂCHES (MATRICE D'EISENHOWER) ============================== */
+const QUADRANTS = [
+  { key: "11", urgent: true, important: true, title: "Faire maintenant", sub: "Urgent et important", color: C.red, bg: C.redBg },
+  { key: "01", urgent: false, important: true, title: "Planifier", sub: "Important, pas urgent", color: C.blue, bg: C.blueBg },
+  { key: "10", urgent: true, important: false, title: "Expédier vite", sub: "Urgent, moins important", color: C.orangeText, bg: C.orangeBg },
+  { key: "00", urgent: false, important: false, title: "Plus tard / éliminer", sub: "Ni urgent ni important", color: C.gray, bg: C.sunken },
+];
+
+const TEMPLATE_PRESETS = [
+  { text: "Envoyer la facture du mois", every: "month", day: 1, target: "__virement", label: "Facture du mois (le 1er, clients au virement)" },
+  { text: "Point mensuel client", every: "month", day: 15, target: "__all", label: "Point mensuel (le 15, tous les clients)" },
+  { text: "Revue de la semaine du CRM", every: "week", day: 1, target: "", label: "Revue du lundi (sans client)" },
+];
+
+function RecurringCard({ data, save }) {
+  const tpls = data.taskTemplates || [];
+  const [text, setText] = useState("");
+  const [target, setTarget] = useState("__all");
+  const [every, setEvery] = useState("month");
+  const [day, setDay] = useState(1);
+  const DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+  const add = (tpl) => {
+    const t = { id: uid(), urgent: false, important: true, ...tpl };
+    // si l'échéance de cette période est déjà passée, on commence à la période suivante
+    if (recurringDue(t) < localISO()) t.lastKey = recurringKey(t);
+    save({ ...data, taskTemplates: [...tpls, t] });
+  };
+  const label = (t) => {
+    const who = t.target === "__all" ? "tous les clients actifs" : t.target === "__virement" ? "clients au virement" : t.target ? shortName(data.clients.find((c) => c.id === t.target)) || "client supprimé" : "sans client";
+    return `${t.text} · ${who} · ${t.every === "week" ? `chaque ${DAYS[(t.day || 1) - 1]}` : `le ${t.day} du mois`}`;
+  };
+  const missing = TEMPLATE_PRESETS.filter((p) => !tpls.some((t) => t.text === p.text && t.every === p.every));
+  return (
+    <Card>
+      <details>
+        <summary style={{ cursor: "pointer", fontSize: 15, fontWeight: 600, color: C.ink }}>Tâches récurrentes ({tpls.length})</summary>
+        <div style={{ fontSize: 12, color: C.gray, margin: "10px 0" }}>Elles se créent toutes seules au début de chaque semaine ou de chaque mois, à l'ouverture du CRM.</div>
+        {missing.length > 0 && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+            {missing.map((p) => <Btn key={p.label} small variant="ghost" onClick={() => add(p)}><Plus size={12} />{p.label}</Btn>)}
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input style={{ ...inputStyle, flex: "1 1 180px" }} placeholder="Ex : Valider les posts de la semaine" value={text} onChange={(e) => setText(e.target.value)} />
+          <select style={inputStyle} value={target} onChange={(e) => setTarget(e.target.value)}>
+            <option value="__all">Tous les clients actifs</option>
+            <option value="__virement">Clients au virement</option>
+            <option value="">Sans client</option>
+            {data.clients.filter((c) => c.status === "actif").map((c) => <option key={c.id} value={c.id}>{shortName(c)}</option>)}
+          </select>
+          <select style={inputStyle} value={every} onChange={(e) => { setEvery(e.target.value); setDay(1); }}>
+            <option value="month">Chaque mois</option>
+            <option value="week">Chaque semaine</option>
+          </select>
+          {every === "week" ? (
+            <select style={inputStyle} value={day} onChange={(e) => setDay(Number(e.target.value))}>{DAYS.map((d, i) => <option key={d} value={i + 1}>{d}</option>)}</select>
+          ) : (
+            <input type="number" min={1} max={28} style={{ ...inputStyle, width: 70 }} value={day} onChange={(e) => setDay(Math.min(28, Math.max(1, Number(e.target.value) || 1)))} aria-label="Jour du mois" />
+          )}
+          <Btn small onClick={() => { if (text.trim()) { add({ text: text.trim(), target, every, day }); setText(""); } }}><Plus size={13} />Ajouter</Btn>
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 12 }}>
+          {tpls.map((t) => (
+            <div key={t.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: C.sunken, borderRadius: 8, padding: "7px 10px", fontSize: 12 }}>
+              <span>{label(t)}</span>
+              <button aria-label="Supprimer le modèle" onClick={() => save({ ...data, taskTemplates: tpls.filter((x) => x.id !== t.id) })} style={{ border: "none", background: "transparent", cursor: "pointer" }}><Trash2 size={13} color={C.gray} /></button>
+            </div>
+          ))}
+        </div>
+      </details>
+    </Card>
+  );
+}
+
+function TachesTab({ data, save }) {
+  const [text, setText] = useState("");
+  const [clientId, setClientId] = useState(() => lsGet("vp-task-client"));
+  const [due, setDue] = useState("");
+  const [urgent, setUrgent] = useState(false);
+  const [important, setImportant] = useState(true);
+  const [filter, setFilter] = useState("tous");
+  const [showDone, setShowDone] = useState(false);
+  const [copied, setCopied] = useState("");
+  const inputRef = useRef(null);
+
+  const tasks = data.tasks || [];
+  const clientName = (id) => shortName(data.clients.find((c) => c.id === id));
+  const setTasks = (next) => save({ ...data, tasks: next });
+  const pickDue = (v) => { setDue(v); if (v && v <= addDaysISO(localISO(), 2)) setUrgent(true); };
+  const pickClient = (v) => { setClientId(v); lsSet("vp-task-client", v); };
+  const addTask = () => {
+    if (!text.trim()) return;
+    setTasks([...tasks, { id: uid(), text: text.trim(), clientId: clientId || null, due: due || "", urgent, important, done: false, sent: false, createdAt: new Date().toISOString() }]);
+    setText(""); setDue(""); setUrgent(false); setImportant(true);
+    if (inputRef.current) inputRef.current.focus();
+  };
+  const patch = (id, p) => setTasks(tasks.map((t) => (t.id === id ? { ...t, ...p } : t)));
+  const remove = (id) => setTasks(tasks.filter((t) => t.id !== id));
+
+  const today = localISO();
+  const visible = tasks.filter((t) => (filter === "tous" || (filter === "aucun" ? !t.clientId : t.clientId === filter)) && (showDone || !t.done));
+  const sortTasks = (a, b) => (a.due || "9999").localeCompare(b.due || "9999");
+  const pending = tasks.filter((t) => !t.done);
+  const toSend = pending.filter((t) => !t.sent);
+  const quadrantLabel = (t) => QUADRANTS.find((q) => q.urgent === isUrgent(t) && q.important === !!t.important).title;
+  const copyForTasks = async () => {
+    const lines = toSend.map((t) => `- ${t.clientId ? `[${clientName(t.clientId)}] ` : ""}${t.text}${t.due ? ` | échéance ${t.due}` : ""} | ${quadrantLabel(t)}`);
+    const out = `Tâches Vulpix à créer dans Google Tasks (${lines.length}) :\n${lines.join("\n")}`;
+    try {
+      await navigator.clipboard.writeText(out);
+      setTasks(tasks.map((t) => (toSend.some((s) => s.id === t.id) ? { ...t, sent: true } : t)));
+      setCopied(`${lines.length} tâche(s) copiée(s). Colle-les-moi dans le chat.`);
+    } catch (e) { setCopied("Copie impossible sur ce navigateur."); }
+    setTimeout(() => setCopied(""), 5000);
+  };
+  const toggleStyle = (on, color, bg) => ({
+    cursor: "pointer", fontFamily: FONT, fontSize: 12, fontWeight: 500, padding: "7px 12px", borderRadius: 10,
+    border: `1px solid ${on ? color : C.line}`, background: on ? bg : C.card, color: on ? color : C.gray,
+  });
+  const activeClients = data.clients.filter((c) => c.status !== "perdu");
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <Card>
+        <SectionTitle right={
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            {copied && <span style={{ fontSize: 12, color: C.green }}>{copied}</span>}
+            <Btn small variant="ghost" onClick={copyForTasks}><Download size={13} />Copier pour Google Tasks ({toSend.length})</Btn>
+          </div>
+        }>Tâches par client</SectionTitle>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input ref={inputRef} autoFocus style={{ ...inputStyle, flex: "1 1 220px" }} placeholder="Nouvelle tâche, puis Entrée" value={text}
+            onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addTask()} />
+          <select style={inputStyle} value={clientId} onChange={(e) => pickClient(e.target.value)} aria-label="Client">
+            <option value="">Aucun client</option>
+            {activeClients.map((c) => <option key={c.id} value={c.id}>{shortName(c)}</option>)}
+          </select>
+          <input type="date" style={inputStyle} value={due} onChange={(e) => pickDue(e.target.value)} aria-label="Échéance" />
+          <button type="button" onClick={() => setUrgent(!urgent)} style={toggleStyle(urgent, C.red, C.redBg)}>Urgent</button>
+          <button type="button" onClick={() => setImportant(!important)} style={toggleStyle(important, C.blue, C.blueBg)}>Important</button>
+          <Btn onClick={addTask}><Plus size={13} />Ajouter</Btn>
+        </div>
+        <div style={{ fontSize: 11, color: C.faint, marginTop: 8 }}>Le client choisi reste sélectionné pour enchaîner. Une échéance dans moins de 3 jours rend la tâche urgente automatiquement.</div>
+        <div style={{ display: "flex", gap: 8, marginTop: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <select style={{ ...inputStyle, fontSize: 12 }} value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filtrer par client">
+            <option value="tous">Tous les clients</option>
+            <option value="aucun">Sans client</option>
+            {activeClients.map((c) => <option key={c.id} value={c.id}>{shortName(c)}</option>)}
+          </select>
+          <label style={{ fontSize: 12, color: C.gray, display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
+            <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} />Afficher les tâches faites
+          </label>
+          <span style={{ fontSize: 12, color: C.faint }}>{pending.length} en cours</span>
+        </div>
+      </Card>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(380px, 1fr))", gap: 16 }}>
+        {QUADRANTS.map((q) => {
+          const list = visible.filter((t) => isUrgent(t) === q.urgent && !!t.important === q.important).sort(sortTasks);
+          return (
+            <Card key={q.key} style={{ padding: 16 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 600, color: q.color }}>{q.title}</div>
+                  <div style={{ fontSize: 11, color: C.faint }}>{q.sub}</div>
+                </div>
+                <Badge color={q.color} bg={q.bg}>{list.filter((t) => !t.done).length}</Badge>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {list.length === 0 && <div style={{ fontSize: 12, color: C.faint, padding: "6px 2px" }}>Rien ici.</div>}
+                {list.map((t) => {
+                  const late = t.due && !t.done && t.due < today;
+                  const auto = !t.urgent && isUrgent(t);
+                  return (
+                    <div key={t.id} style={{ display: "flex", gap: 8, alignItems: "flex-start", background: C.sunken, borderRadius: 8, padding: "8px 10px" }}>
+                      <input type="checkbox" checked={!!t.done} onChange={() => patch(t.id, { done: !t.done })} style={{ marginTop: 3 }} aria-label="Fait" />
+                      <div style={{ flex: 1, fontSize: 12, textDecoration: t.done ? "line-through" : "none", color: t.done ? C.gray : C.ink }}>
+                        {t.clientId && <strong>{clientName(t.clientId)} — </strong>}{t.text}
+                        {t.due && <span style={{ color: late ? C.red : C.gray }}> · {fmtDateFR(t.due)}{late ? " (en retard)" : ""}</span>}
+                        {auto && <span style={{ color: C.orangeText }}> · urgent auto</span>}
+                        {t.recurring && <span style={{ color: C.faint }}> · récurrente</span>}
+                        {t.sent && <span style={{ color: C.faint }}> · envoyée à Tasks</span>}
+                      </div>
+                      <button title="Basculer urgent" onClick={() => patch(t.id, { urgent: !t.urgent })} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, color: t.urgent ? C.red : C.faint, fontFamily: FONT }}>U</button>
+                      <button title="Basculer important" onClick={() => patch(t.id, { important: !t.important })} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, color: t.important ? C.blue : C.faint, fontFamily: FONT }}>I</button>
+                      <button aria-label="Supprimer" onClick={() => remove(t.id)} style={{ border: "none", background: "transparent", cursor: "pointer" }}>
+                        <Trash2 size={13} color={C.gray} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+      <RecurringCard data={data} save={save} />
+    </div>
+  );
+}
+
+/* ============================== FINANCES : ENCAISSEMENTS, STRIPE, SIMULATEUR, RENTABILITÉ ============================== */
+const normTxt = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const toNum = (s) => {
+  let v = String(s == null ? "" : s).replace(/[^\d.,-]/g, "");
+  if (v.includes(",") && v.includes(".")) v = v.replace(/\./g, "");
+  v = v.replace(",", ".");
+  return parseFloat(v) || 0;
+};
+
+function parseCSV(text) {
+  const first = text.split(/\r?\n/)[0] || "";
+  const sep = (first.match(/;/g) || []).length > (first.match(/,/g) || []).length ? ";" : ",";
+  const rows = [];
+  let row = [], cur = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === sep) { row.push(cur); cur = ""; }
+    else if (ch === "\n") { row.push(cur); rows.push(row); row = []; cur = ""; }
+    else if (ch !== "\r") cur += ch;
+  }
+  if (cur !== "" || row.length) { row.push(cur); rows.push(row); }
+  return rows.filter((r) => r.some((x) => x.trim() !== ""));
+}
+
+const clientAliases = (c) => (c.name || "").split(/[/()]/).map((x) => normTxt(x)).filter((x) => x.length >= 3);
+const matchClient = (clients, hay) => {
+  const h = ` ${normTxt(hay)} `;
+  const compact = h.replace(/ /g, "");
+  return clients.find((c) => clientAliases(c).some((a) => h.includes(` ${a} `) || (a.length >= 8 && compact.includes(a.replace(/ /g, ""))))) || null;
+};
+
+// Export « Paiements » de Stripe (CSV) → lignes d'encaissement. Aucune clé API n'est nécessaire.
+function importStripeCSV(text, data) {
+  const rows = parseCSV(text.replace(/^﻿/, ""));
+  if (rows.length < 2) return { error: "Fichier vide ou illisible." };
+  const head = rows[0].map(normTxt);
+  const find = (...res) => head.findIndex((h) => res.some((r) => r.test(h)));
+  const iId = find(/^id$/);
+  const iDate = find(/created|cree|^date/);
+  const iAmt = find(/^amount$/, /^montant$/);
+  const iRef = find(/refunded|rembours/);
+  const iStatus = find(/^status$/, /^statut$/);
+  const iDesc = find(/^description$/);
+  const iName = find(/customer description|description du client|customer name|nom du client/);
+  const iMail = find(/customer email|e mail du client|email du client/);
+  if (iAmt < 0 || iDate < 0) return { error: "Colonnes « Montant » et « Date » introuvables : exporte les paiements depuis Stripe (Paiements → Exporter)." };
+  const known = new Set((data.encaissements || []).map((e) => e.ref).filter(Boolean));
+  const lines = [];
+  let doublons = 0, ignores = 0, sansClient = 0;
+  rows.slice(1).forEach((r) => {
+    const status = iStatus >= 0 ? normTxt(r[iStatus]) : "paid";
+    if (!/paid|succeeded|reussi|paye|success/.test(status)) { ignores++; return; }
+    const amount = toNum(r[iAmt]) - (iRef >= 0 ? toNum(r[iRef]) : 0);
+    if (amount <= 0) { ignores++; return; }
+    const d = String(r[iDate] || "").trim();
+    let iso = "";
+    const m1 = d.match(/^(\d{4})-(\d{2})-(\d{2})/), m2 = d.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+    if (m1) iso = `${m1[1]}-${m1[2]}-${m1[3]}`; else if (m2) iso = `${m2[3]}-${m2[2]}-${m2[1]}`;
+    if (!iso) { ignores++; return; }
+    const label = [iName >= 0 ? r[iName] : "", iMail >= 0 ? r[iMail] : "", iDesc >= 0 ? r[iDesc] : ""].filter(Boolean).join(" · ");
+    const ref = iId >= 0 && r[iId] ? r[iId] : `${iso}|${amount}|${label}`;
+    if (known.has(ref)) { doublons++; return; }
+    known.add(ref);
+    const cl = matchClient(data.clients, label);
+    if (!cl) sansClient++;
+    lines.push({ id: uid(), clientId: cl ? cl.id : null, month: iso.slice(0, 7), amount, invoiceNo: "", paid: true, paidDate: iso, mode: "stripe", ref, label });
+  });
+  return { lines, doublons, ignores, sansClient };
+}
+
+function EncaissementsCard({ data, save, computed }) {
+  const cur = computed.curMonth;
+  const months = useMemo(() => {
+    const out = [];
+    const base = new Date();
+    for (let i = -5; i <= 1; i++) out.push(monthKey(new Date(base.getFullYear(), base.getMonth() + i, 1)));
+    (data.encaissements || []).forEach((e) => { if (!out.includes(e.month)) out.push(e.month); });
+    return out.sort().reverse();
+  }, [data.encaissements]);
+  const [month, setMonth] = useState(cur);
+  const [msg, setMsg] = useState("");
+  const [newClient, setNewClient] = useState("");
+  const [newAmount, setNewAmount] = useState("");
+  const enc = data.encaissements || [];
+  const rows = enc.filter((e) => e.month === month).sort((a, b) => shortName(data.clients.find((c) => c.id === a.clientId)).localeCompare(shortName(data.clients.find((c) => c.id === b.clientId))));
+  const facture = rows.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const encaisse = rows.filter((e) => e.paid).reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const setEnc = (next) => save({ ...data, encaissements: next });
+  const patch = (id, p) => setEnc(enc.map((e) => (e.id === id ? { ...e, ...p } : e)));
+
+  const generate = () => {
+    const todo = data.clients.filter((c) => c.status === "actif" && c.mrr > 0 && (!c.startDate || c.startDate.slice(0, 7) <= month) && !rows.some((e) => e.clientId === c.id));
+    if (!todo.length) { setMsg("Toutes les lignes du mois existent déjà."); return; }
+    setEnc([...enc, ...todo.map((c) => ({ id: uid(), clientId: c.id, month, amount: Number(c.mrr), invoiceNo: "", paid: false, paidDate: "", mode: c.payment || "" }))]);
+    setMsg(`${todo.length} ligne(s) créée(s) à partir des MRR.`);
+  };
+  const addLine = () => {
+    if (!newAmount) return;
+    setEnc([...enc, { id: uid(), clientId: newClient || null, month, amount: Number(newAmount), invoiceNo: "", paid: false, paidDate: "", mode: "" }]);
+    setNewAmount("");
+  };
+  const onFile = (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = importStripeCSV(String(reader.result || ""), data);
+      if (res.error) { setMsg(res.error); return; }
+      // une ligne Stripe remplace la ligne « à encaisser » du même client et du même mois (même montant)
+      let next = [...enc];
+      res.lines.forEach((l) => {
+        const idx = next.findIndex((x) => !x.paid && x.clientId && x.clientId === l.clientId && x.month === l.month && Number(x.amount) === l.amount);
+        if (idx >= 0) next[idx] = { ...next[idx], paid: true, paidDate: l.paidDate, mode: "stripe", ref: l.ref, label: l.label };
+        else next.push(l);
+      });
+      setEnc(next);
+      setMsg(`${res.lines.length} paiement(s) importé(s), ${res.doublons} déjà présent(s), ${res.ignores} ignoré(s) (échoués ou remboursés)${res.sansClient ? `, ${res.sansClient} à rattacher à un client ci-dessous` : ""}.`);
+    };
+    reader.readAsText(f);
+    e.target.value = "";
+  };
+  const orphan = enc.filter((e) => !e.clientId && e.month === month).length;
+
+  return (
+    <Card>
+      <SectionTitle right={
+        <select style={inputStyle} value={month} onChange={(e) => setMonth(e.target.value)} aria-label="Mois">
+          {months.map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
+        </select>
+      }>Encaissements</SectionTitle>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 14 }}>
+        {[["Facturé", facture, C.ink], ["Encaissé", encaisse, C.green], ["Reste à encaisser", facture - encaisse, facture - encaisse > 0 ? C.orangeText : C.gray]].map(([l, v, col]) => (
+          <div key={l} style={{ background: C.sunken, borderRadius: 10, padding: "10px 12px" }}>
+            <div style={{ fontSize: 11, color: C.gray }}>{l}</div>
+            <div style={{ fontSize: 18, fontWeight: 600, color: col }}>{euro(v)}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+        <Btn small onClick={generate}><Plus size={13} />Générer les lignes du mois</Btn>
+        <label className="vx-btn" style={{ cursor: "pointer", fontFamily: FONT, fontWeight: 500, fontSize: 12, padding: "6px 11px", borderRadius: 10, display: "inline-flex", alignItems: "center", gap: 7, background: C.card, color: C.ink, border: `1px solid ${C.line}` }}>
+          <Download size={13} />Importer un export Stripe (CSV)
+          <input type="file" accept=".csv,text/csv" onChange={onFile} style={{ display: "none" }} />
+        </label>
+      </div>
+      {msg && <div style={{ fontSize: 12, color: C.ink2, background: C.blueBg, borderRadius: 8, padding: "8px 10px", marginBottom: 12 }}>{msg}</div>}
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {rows.length === 0 && <div style={{ fontSize: 12, color: C.faint }}>Aucune ligne pour {monthLabel(month)}. « Générer » crée une ligne par client actif, au montant de son MRR.</div>}
+        {rows.map((e) => (
+          <div key={e.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: e.paid ? C.greenBg : C.sunken, borderRadius: 8, padding: "7px 10px" }}>
+            <input type="checkbox" checked={!!e.paid} aria-label="Encaissé" onChange={() => patch(e.id, { paid: !e.paid, paidDate: !e.paid ? localISO() : "" })} />
+            <select style={{ ...inputStyle, fontSize: 12, padding: "5px 8px", flex: "1 1 150px" }} value={e.clientId || ""} onChange={(ev) => {
+              const cid = ev.target.value || null;
+              // un paiement rattaché remplace la ligne « à encaisser » identique du même client
+              setEnc(enc.filter((x) => !(cid && e.paid && x.id !== e.id && !x.paid && x.clientId === cid && x.month === e.month && Number(x.amount) === Number(e.amount))).map((x) => (x.id === e.id ? { ...x, clientId: cid } : x)));
+            }} aria-label="Client">
+              <option value="">{e.label ? `À rattacher : ${e.label.slice(0, 40)}` : "Sans client"}</option>
+              {data.clients.filter((c) => c.status !== "perdu").map((c) => <option key={c.id} value={c.id}>{shortName(c)}</option>)}
+            </select>
+            <input type="number" style={{ ...inputStyle, fontSize: 12, padding: "5px 8px", width: 90 }} value={e.amount} onChange={(ev) => patch(e.id, { amount: parseFloat(ev.target.value) || 0 })} aria-label="Montant" />
+            <input style={{ ...inputStyle, fontSize: 12, padding: "5px 8px", width: 110 }} placeholder="N° facture" value={e.invoiceNo || ""} onChange={(ev) => patch(e.id, { invoiceNo: ev.target.value })} />
+            <span style={{ fontSize: 11, color: C.gray, minWidth: 54 }}>{e.mode === "stripe" ? "Stripe" : e.mode === "virement" ? "Virement" : ""}{e.paid && e.paidDate ? ` · ${fmtDateFR(e.paidDate)}` : ""}</span>
+            <button aria-label="Supprimer" onClick={() => setEnc(enc.filter((x) => x.id !== e.id))} style={{ border: "none", background: "transparent", cursor: "pointer" }}><Trash2 size={13} color={C.gray} /></button>
+          </div>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+        <select style={{ ...inputStyle, fontSize: 12 }} value={newClient} onChange={(e) => setNewClient(e.target.value)} aria-label="Client de la ligne à ajouter">
+          <option value="">Ligne libre (sans client)</option>
+          {data.clients.filter((c) => c.status !== "perdu").map((c) => <option key={c.id} value={c.id}>{shortName(c)}</option>)}
+        </select>
+        <input type="number" style={{ ...inputStyle, fontSize: 12, width: 100 }} placeholder="Montant" value={newAmount} onChange={(e) => setNewAmount(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addLine()} />
+        <Btn small variant="ghost" onClick={addLine}><Plus size={12} />Ajouter une ligne</Btn>
+      </div>
+      {orphan > 0 && <div style={{ fontSize: 11, color: C.orangeText, marginTop: 10 }}>{orphan} ligne(s) sans client : rattache-les pour que le suivi par client soit juste.</div>}
+      <div style={{ fontSize: 11, color: C.faint, marginTop: 12, lineHeight: 1.5 }}>
+        Ces lignes alimentent le CA de la carte « Seuils fiscaux » : un mois passé compte pour les paiements encaissés ; le mois en cours pour le plus élevé entre les lignes et le MRR. Un CA saisi à la main dans Réglages reste prioritaire. L'import Stripe se fait par export CSV : une clé API Stripe n'a rien à faire dans une page web.
+      </div>
+    </Card>
+  );
+}
+
+function SimulateurVL({ data, save, computed }) {
+  const saved = (data.settings && data.settings.simu) || {};
+  const [leg, setLeg] = useState(saved.leg ?? 44800);
+  const [ep, setEp] = useState(saved.ep ?? 19310);
+  const [per, setPer] = useState(saved.per ?? 0);
+  const [limit, setLimit] = useState(saved.limit ?? 73948);
+  const [changes, setChanges] = useState(saved.changes ?? [{ id: uid(), label: "Romy repasse à 149 € (janv. 2027)", delta: -110, on: true }]);
+  const [ups, setUps] = useState(saved.ups ?? {});
+  const [savedMsg, setSavedMsg] = useState("");
+
+  const pendingUps = [];
+  data.clients.filter((c) => c.status === "actif").forEach((c) => (c.upgrades || []).filter((u) => u.statut === "en attente").forEach((u) => {
+    const delta = Math.max(0, (Number(u.montant) || 0) - (Number(c.mrr) || 0));
+    if (delta > 0) pendingUps.push({ key: `${c.id}:${u.id}`, label: `Upgrade ${shortName(c)} → ${euro(u.montant)}`, delta });
+  }));
+
+  const outils = Number(data.settings.coutsOutils) || 35;
+  const prudent = Number(data.settings.caRepereLiberatoire) / 12 || 2525;
+  const mrr = computed.mrrActif + changes.filter((c) => c.on).reduce((s, c) => s + (Number(c.delta) || 0), 0) + pendingUps.filter((u) => ups[u.key]).reduce((s, u) => s + u.delta, 0);
+  const ca = mrr * 12;
+  const rfrHors = 0.9 * (leg + ep) + 1200 - per;
+  const rfr = rfrHors + 0.5 * ca;
+  const marge = limit - rfr;
+  const hasVl = rfr <= limit;
+  const maxCa = Math.max(0, (limit - rfrHors) * 2);
+  const maxMrr = maxCa / 12;
+  const maxLeg = (limit - 1200 + per - 0.5 * ca) / 0.9 - ep;
+  const netOf = (caX, vl, p) => caX * (1 - (vl ? 0.231 : 0.269)) - outils * 12 + p * 0.11;
+  const net = netOf(ca, hasVl, per);
+  const capEff = Math.min(3125, maxMrr);
+  const zmEnd = maxCa * 1.052;
+  const needPer = Math.ceil((rfr - limit) / 100) * 100;
+  const perPic = Math.max(0, Math.ceil((0.9 * (45300 + ep) + 1200 + 0.5 * ca - limit) / 100) * 100);
+
+  let alert;
+  if (!hasVl) alert = { kind: "bad", html: <><b>Perte du versement libératoire :</b> le RFR dépasse le plafond de {euro(-marge)}. Surcoût estimé : environ 1 100 €/an d'impôt. Un versement PER d'environ <b>{euro(needPer)}</b> avant le 31/12 rétablirait l'éligibilité (effet du PER sur le RFR à valider avec un comptable).</> };
+  else if (ca > 37500) alert = { kind: "warn", html: <><b>Franchise de TVA dépassée</b> (3 125 €/mois) : tu gardes le versement libératoire mais tu passes en TVA.</> };
+  else if (maxLeg < 45300) alert = { kind: "ok", html: <><b>Versement libératoire tenu</b> tant que ton net imposable Legallais reste sous <b>{euro(maxLeg)}</b>. Si les primes remontaient au pic 2024 (45 300 €), un PER d'environ <b>{euro(perPic)}</b> suffirait.</> };
+  else alert = { kind: "ok", html: <><b>Marge confortable :</b> même au pic 2024 (45 300 €), le versement libératoire reste tenu.</> };
+  const alertStyle = { bad: { bg: C.redBg, col: C.red }, warn: { bg: C.orangeBg, col: C.orangeText }, ok: { bg: C.greenBg, col: C.green } }[alert.kind];
+
+  const worstMax = (((limit - (0.9 * (45300 + ep) + 1200)) * 2) / 12);
+  const series = [];
+  for (let m = 1800; m <= 3400; m += 20) series.push({ mrr: m, scenario: Math.round(netOf(m * 12, m <= maxMrr, per)), pire: Math.round(netOf(m * 12, m <= worstMax, 0)) });
+
+  const memo = () => {
+    save({ ...data, settings: { ...data.settings, simu: { leg, ep, per, limit, changes, ups } } });
+    setSavedMsg("Hypothèses mémorisées."); setTimeout(() => setSavedMsg(""), 3000);
+  };
+  const Slide = ({ label, value, set, min, max, step, pills }) => (
+    <div style={{ marginBottom: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: C.gray, fontWeight: 500, marginBottom: 4 }}><span>{label}</span><span style={{ color: C.ink, fontWeight: 600 }}>{euro(value)}</span></div>
+      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+        <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => set(Number(e.target.value))} style={{ flex: 1, accentColor: C.orange }} />
+        <input type="number" style={{ ...inputStyle, width: 92, padding: "5px 8px", fontSize: 13 }} value={value} onChange={(e) => set(Number(e.target.value) || 0)} />
+      </div>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+        {pills.map(([l, v]) => <button key={l} onClick={() => set(v)} style={{ cursor: "pointer", fontFamily: FONT, fontSize: 11, padding: "3px 9px", borderRadius: 999, border: `1px solid ${C.line}`, background: value === v ? C.sunken : C.card, color: C.gray }}>{l}</button>)}
+      </div>
+    </div>
+  );
+  const kpi = (title, val, sub, col) => (
+    <div style={{ background: C.sunken, borderRadius: 10, padding: "10px 12px" }}>
+      <div style={{ fontSize: 11, color: C.gray }}>{title}</div>
+      <div style={{ fontSize: 19, fontWeight: 600, color: col || C.ink }}>{val}</div>
+      <div style={{ fontSize: 11, color: C.faint }}>{sub}</div>
+    </div>
+  );
+
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 16 }}>
+      <Card>
+        <SectionTitle right={<span style={{ fontSize: 12, color: C.green }}>{savedMsg}</span>}>Hypothèses du foyer</SectionTitle>
+        <Slide label="Net imposable Legallais (par an)" value={leg} set={setLeg} min={32000} max={50000} step={100}
+          pills={[["Est. 2026 · 39 000", 39000], ["Réel 2025 · 41 283", 41283], ["Pic corrigé · 44 800", 44800], ["Pic 2024 · 45 300", 45300]]} />
+        <Slide label="Net imposable Laetitia (par an)" value={ep} set={setEp} min={15000} max={28000} step={50}
+          pills={[["Avant promo · 18 000", 18000], ["Promo · 19 310", 19310], ["+150 € net · 19 800", 19800]]} />
+        <Slide label="Versement PER annuel (hypothèse : déductible du RFR)" value={per} set={setPer} min={0} max={6000} step={100}
+          pills={[["0", 0], ["1 000", 1000], ["2 000", 2000], ["3 000", 3000]]} />
+        {per > 4800 && <div style={{ fontSize: 11, color: C.orangeText, marginBottom: 10 }}>Au-delà d'environ 4 800 €, le plafond de déduction peut être dépassé : à vérifier.</div>}
+        <Field label="Plafond RFR du foyer">
+          <select style={inputStyle} value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
+            <option value={73948}>73 948 € (2027, source secondaire)</option>
+            <option value={73300}>73 300 € (prudent)</option>
+            <option value={73288}>73 288 € (borne basse 2026)</option>
+          </select>
+        </Field>
+        <div style={{ fontSize: 13, fontWeight: 600, margin: "16px 0 8px" }}>Changements de MRR à tester</div>
+        <div style={{ fontSize: 11, color: C.faint, marginBottom: 8 }}>Base : MRR actuel du CRM ({euro(computed.mrrActif)}). Pour un même client, ne coche qu'une option.</div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          {pendingUps.map((u) => (
+            <label key={u.key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: C.sunken, borderRadius: 8, padding: "7px 10px", fontSize: 12, cursor: "pointer" }}>
+              <span><input type="checkbox" checked={!!ups[u.key]} onChange={() => setUps({ ...ups, [u.key]: !ups[u.key] })} /> {u.label}</span>
+              <b style={{ color: C.green }}>+{euro(u.delta)}</b>
+            </label>
+          ))}
+          {changes.map((c) => (
+            <div key={c.id} style={{ display: "flex", gap: 6, alignItems: "center", background: C.sunken, borderRadius: 8, padding: "6px 10px" }}>
+              <input type="checkbox" checked={c.on} onChange={() => setChanges(changes.map((x) => (x.id === c.id ? { ...x, on: !x.on } : x)))} aria-label="Activer" />
+              <input style={{ ...inputStyle, flex: 1, fontSize: 12, padding: "4px 8px" }} value={c.label} onChange={(e) => setChanges(changes.map((x) => (x.id === c.id ? { ...x, label: e.target.value } : x)))} />
+              <input type="number" style={{ ...inputStyle, width: 74, fontSize: 12, padding: "4px 8px" }} value={c.delta} onChange={(e) => setChanges(changes.map((x) => (x.id === c.id ? { ...x, delta: parseFloat(e.target.value) || 0 } : x)))} aria-label="Variation de MRR" />
+              <button aria-label="Supprimer" onClick={() => setChanges(changes.filter((x) => x.id !== c.id))} style={{ border: "none", background: "transparent", cursor: "pointer" }}><Trash2 size={13} color={C.gray} /></button>
+            </div>
+          ))}
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+          <Btn small variant="ghost" onClick={() => setChanges([...changes, { id: uid(), label: "Nouveau changement", delta: 0, on: true }])}><Plus size={12} />Ajouter un changement</Btn>
+          <Btn small onClick={memo}>Mémoriser mes hypothèses</Btn>
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle>Résultat</SectionTitle>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10, marginBottom: 14 }}>
+          {kpi("MRR simulé", euro(mrr), `${euro(ca)} de CA par an`, mrr > prudent ? C.orangeText : C.ink)}
+          {kpi("RFR du foyer estimé", euro(rfr), hasVl ? `marge ${euro(marge)} sous le plafond` : `dépasse de ${euro(-marge)}`, hasVl ? C.green : C.red)}
+          {kpi("MRR max (VL et TVA)", euro(capEff), `Legallais max à ce MRR : ${euro(Math.max(0, maxLeg))}`, mrr <= capEff ? C.green : C.red)}
+          {kpi("Net Vulpix estimé", `${euro(net / 12)}/mois`, `${euro(net)} par an`, C.green)}
+        </div>
+        <div style={{ background: alertStyle.bg, color: alertStyle.col, borderRadius: 10, padding: "10px 12px", fontSize: 12, lineHeight: 1.55, marginBottom: 10 }}>{alert.html}</div>
+        <div style={{ background: C.sunken, borderRadius: 10, padding: "10px 12px", fontSize: 12, color: C.ink2, lineHeight: 1.55, marginBottom: 10 }}>
+          <b>Zone morte :</b> de {euro(maxCa)} ({euro(maxCa / 12)}/mois) à {euro(zmEnd)} de CA. {maxCa > 37500 ? "Ici la franchise de TVA arrive avant : la zone morte ne te concerne pas." : "Dedans, ton net est inférieur à celui de ton plafond ; au-delà, il le dépasse de nouveau."}
+        </div>
+        <div style={{ background: C.blueBg, color: C.blue, borderRadius: 10, padding: "10px 12px", fontSize: 12, lineHeight: 1.55, marginBottom: 14 }}>
+          <b>Alerte d'avril 2027 :</b> compare ton net imposable Legallais cumulé à fin avril avec 2024 (17 047 €), 2025 (14 289 €) et 2026 (14 487 €). Au-dessus de ~16 500 €, tu es sur une trajectoire de pic : PER avant le 31/12 ou on limite les upgrades.
+        </div>
+        <div style={{ fontSize: 12, color: C.gray, marginBottom: 6 }}>Net annuel Vulpix selon le MRR (trait plein : ton scénario · pointillé : pire cas pic 2024 sans PER)</div>
+        <div style={{ width: "100%", height: 240 }}>
+          <ResponsiveContainer>
+            <LineChart data={series} margin={{ top: 24, right: 14, bottom: 0, left: 0 }}>
+              <CartesianGrid stroke={C.line} strokeDasharray="3 3" />
+              <XAxis type="number" dataKey="mrr" domain={[1800, 3400]} ticks={[1800, 2200, 2600, 3000, 3400]} tick={{ fontSize: 11, fill: C.gray }} tickFormatter={(v) => `${v}€`} />
+              <YAxis tick={{ fontSize: 11, fill: C.gray }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} domain={["dataMin - 1000", "dataMax + 1000"]} width={38} />
+              <Tooltip formatter={(v, n) => [euro(v), n === "scenario" ? "Ton scénario" : "Pire cas"]} labelFormatter={(l) => `MRR ${l} €`} />
+              {maxMrr >= 1800 && maxMrr <= 3400 && <ReferenceLine x={Math.round(maxMrr / 20) * 20} stroke="#8E5BD6" strokeDasharray="4 3" label={{ value: "plafond VL", fontSize: 10, fill: "#8E5BD6", position: "top" }} />}
+              <ReferenceLine x={3125} stroke={C.zRed} strokeDasharray="4 3" label={{ value: "TVA", fontSize: 10, fill: C.zRed, position: "top" }} />
+              <Line type="linear" dataKey="pire" stroke="#E667A0" strokeDasharray="5 4" dot={false} strokeWidth={1.6} isAnimationActive={false} />
+              <Line type="linear" dataKey="scenario" stroke={C.zGreen} dot={false} strokeWidth={2.4} isAnimationActive={false} />
+              {mrr >= 1800 && mrr <= 3400 && <ReferenceDot x={Math.round(mrr / 20) * 20} y={Math.round(net)} r={5} fill={hasVl ? C.zGreen : C.zRed} stroke="#fff" />}
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+        <div style={{ fontSize: 11, color: C.faint, marginTop: 10, lineHeight: 1.5 }}>
+          Hypothèses : foyer à 2,5 parts, abattement de 10 % sur les salaires, 50 % du CA Vulpix compté dans le RFR, 1 200 € de marge, impôt marginal de 11 % pour le PER. Les plafonds par part (29 315 € en 2026, 29 579 € en 2027) viennent de sources secondaires, à confirmer sur impots.gouv.fr. L'effet du PER sur le RFR est à valider avec un comptable. Estimations, pas un conseil financier.
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function RentabiliteCard({ data, computed }) {
+  const [win, setWin] = useState("3");
+  const now = new Date();
+  const nMonths = win === "1" ? 1 : win === "3" ? 3 : 6;
+  const monthsList = [];
+  const firstSession = data.sessions.map((s) => (s.date || "").slice(0, 7)).filter(Boolean).sort()[0] || monthKey(now);
+  for (let i = nMonths - 1; i >= 0; i--) {
+    const k = monthKey(new Date(now.getFullYear(), now.getMonth() - i, 1));
+    if (k >= firstSession) monthsList.push(k);
+  }
+  // le mois en cours ne compte qu'au prorata des jours écoulés
+  const weightOf = (m) => (m === monthKey(now) ? now.getDate() / new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() : 1);
+  const minutes = {};
+  data.sessions.filter((s) => s.date && monthsList.includes(s.date.slice(0, 7))).forEach((s) => {
+    const d = Number(s.duration) || 0;
+    const cl = s.clients || [];
+    if (d <= 0 || cl.length === 0) return;
+    const wts = cl.map((x) => ((s.category === "posts" || s.category === "geoposts") && x.count > 0 ? x.count : 1));
+    const sum = wts.reduce((a, b) => a + b, 0);
+    cl.forEach((x, i) => { minutes[x.id] = (minutes[x.id] || 0) + (d * wts[i]) / sum; });
+  });
+  const [s0, s1, s2] = data.settings.tjmSeuils;
+  const rows = (computed.activeClients || []).map((c) => {
+    const active = monthsList.filter((m) => !c.startDate || c.startDate.slice(0, 7) <= m).reduce((a, m) => a + weightOf(m), 0);
+    const hours = (minutes[c.id] || 0) / 60;
+    const revenu = (Number(c.mrr) || 0) * active;
+    return { c, hours, revenu, rate: hours > 0 ? revenu / hours : null };
+  }).filter((r) => r.revenu > 0).sort((a, b) => (a.rate ?? Infinity) - (b.rate ?? Infinity));
+  const noTime = rows.filter((r) => r.rate === null).length;
+  const maxRate = Math.max(1, ...rows.map((r) => r.rate || 0));
+  return (
+    <Card>
+      <SectionTitle right={
+        <select style={inputStyle} value={win} onChange={(e) => setWin(e.target.value)} aria-label="Période">
+          <option value="1">Ce mois</option><option value="3">3 derniers mois</option><option value="6">6 derniers mois</option>
+        </select>
+      }>Rentabilité par client</SectionTitle>
+      <div style={{ fontSize: 12, color: C.gray, marginBottom: 12, lineHeight: 1.5 }}>MRR perçu sur la période (le mois en cours au prorata des jours écoulés, les mois d’avant ta première session ignorés) divisé par le temps saisi pour ce client, rendez-vous inclus. Les plus faibles en haut : ce sont ceux à augmenter ou à lâcher.</div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {rows.map(({ c, hours, revenu, rate }) => {
+          const z = rate === null ? { color: C.faint } : zoneColorForTJM(rate, data.settings.tjmSeuils);
+          const w = rate === null ? 0 : Math.min(100, (rate / maxRate) * 100);
+          return (
+            <div key={c.id} style={{ background: C.sunken, borderRadius: 8, padding: "8px 10px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12, flexWrap: "wrap" }}>
+                <span><b>{shortName(c)}</b> <span style={{ color: C.gray }}>· {euro(c.mrr)}/mois</span></span>
+                <span style={{ color: rate === null ? C.faint : z.color, fontWeight: 600 }}>{rate === null ? "pas de temps saisi" : `${euro1(rate)}/h`} <span style={{ color: C.faint, fontWeight: 400 }}>· {fmtDuree(hours * 60)}</span></span>
+              </div>
+              <div style={{ height: 6, background: C.card, borderRadius: 4, marginTop: 6 }}><div style={{ width: `${w}%`, height: 6, background: z.color, borderRadius: 4 }} /></div>
+            </div>
+          );
+        })}
+        {rows.length === 0 && <div style={{ fontSize: 12, color: C.faint }}>Pas encore de données sur cette période.</div>}
+      </div>
+      <div style={{ fontSize: 11, color: C.faint, marginTop: 10 }}>Seuils : rouge sous {s0} €/h, orange sous {s1} €/h, vert sous {s2} €/h, bleu au-delà (réglables dans Réglages).{noTime > 0 ? ` ${noTime} client(s) sans session saisie sur la période.` : ""}</div>
+    </Card>
+  );
+}
+
+function FinancesTab({ data, save, computed }) {
+  const [sub, setSub] = useState("enc");
+  const subs = [["enc", "Encaissements"], ["simu", "Simulateur VL"], ["renta", "Rentabilité"]];
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", gap: 4, background: C.card, border: `1px solid ${C.line}`, borderRadius: 12, padding: 3, alignSelf: "flex-start" }}>
+        {subs.map(([k, l]) => (
+          <button key={k} onClick={() => setSub(k)} style={{ border: "none", cursor: "pointer", fontFamily: FONT, fontSize: 13, fontWeight: 500, padding: "7px 13px", borderRadius: 9, background: sub === k ? C.sunken : "transparent", color: sub === k ? C.ink : C.gray }}>{l}</button>
+        ))}
+      </div>
+      {sub === "enc" && <EncaissementsCard data={data} save={save} computed={computed} />}
+      {sub === "simu" && <SimulateurVL data={data} save={save} computed={computed} />}
+      {sub === "renta" && <RentabiliteCard data={data} computed={computed} />}
+    </div>
+  );
+}
+
+/* ============================== PIPELINE PROSPECTS ============================== */
+const PIPELINE_STAGES = [
+  { key: "contact", label: "À contacter", p: 0.1 },
+  { key: "devis", label: "Devis envoyé", p: 0.3 },
+  { key: "relance", label: "En relance", p: 0.4 },
+  { key: "negociation", label: "Négociation", p: 0.6 },
+  { key: "signature", label: "Signature imminente", p: 0.85 },
+];
+const stageOf = (c) => PIPELINE_STAGES.find((s) => s.key === c.stage) || PIPELINE_STAGES[1];
+
+function PipelineCard({ data, save, computed }) {
+  const prospects = data.clients.filter((c) => c.status === "prospect");
+  const [name, setName] = useState("");
+  const [espere, setEspere] = useState("");
+  const patch = (id, p) => save({ ...data, clients: data.clients.map((c) => (c.id === id ? { ...c, ...p } : c)) });
+  const add = () => {
+    if (!name.trim()) return;
+    save({ ...data, clients: [...data.clients, { id: uid(), name: name.trim(), sector: "", zone: "", status: "prospect", mrr: 0, mrrEspere: Number(espere) || 0, stage: "devis", payment: "", postsPerWeek: 0, upgrades: [], echeances: [], startDate: "" }] });
+    setName(""); setEspere("");
+  };
+  const espereOf = (c) => Number(c.mrrEspere) || Number(c.mrr) || 0;
+  const pondere = prospects.reduce((s, c) => s + espereOf(c) * stageOf(c).p, 0);
+  const tout = prospects.reduce((s, c) => s + espereOf(c), 0);
+  const prudent = (Number(data.settings.caRepereLiberatoire) || 0) / 12;
+  const today = localISO();
+  return (
+    <Card>
+      <SectionTitle>Pipeline prospects</SectionTitle>
+      {prospects.length > 0 && (
+        <div style={{ fontSize: 12, color: C.ink2, background: C.sunken, borderRadius: 10, padding: "9px 12px", marginBottom: 12, lineHeight: 1.6 }}>
+          MRR actuel <b>{euro(computed.mrrActif)}</b> · probable <b>{euro(computed.mrrActif + pondere)}</b> (pondéré par l'avancement, +{euro(pondere)}) · si tout signe <b style={{ color: computed.mrrActif + tout > prudent ? C.orangeText : C.ink }}>{euro(computed.mrrActif + tout)}</b>
+          {prudent > 0 && <> · repère prudent {euro(prudent)}{computed.mrrActif + tout > prudent ? ". Au-dessus : arbitre avec le simulateur avant de tout signer." : "."}</>}
+        </div>
+      )}
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {prospects.map((c) => {
+          const late = c.relanceDate && c.relanceDate <= today;
+          return (
+            <div key={c.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: C.sunken, borderRadius: 8, padding: "7px 10px" }}>
+              <b style={{ fontSize: 12, flex: "1 1 130px" }}>{shortName(c)}</b>
+              <select style={{ ...inputStyle, fontSize: 12, padding: "5px 8px" }} value={stageOf(c).key} onChange={(e) => patch(c.id, { stage: e.target.value })} aria-label="Étape">
+                {PIPELINE_STAGES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+              </select>
+              <input type="number" style={{ ...inputStyle, fontSize: 12, padding: "5px 8px", width: 80 }} value={c.mrrEspere ?? ""} placeholder="MRR €" onChange={(e) => patch(c.id, { mrrEspere: parseFloat(e.target.value) || 0 })} aria-label="MRR espéré" />
+              <input type="date" style={{ ...inputStyle, fontSize: 12, padding: "5px 8px", borderColor: late ? C.zRed : C.line }} value={c.relanceDate || ""} onChange={(e) => patch(c.id, { relanceDate: e.target.value })} aria-label="Date de relance" title="Date de relance" />
+              <Btn small variant="ghost" onClick={() => patch(c.id, { status: "actif", mrr: espereOf(c), startDate: today, stage: "signe" })}><Check size={12} />Signé</Btn>
+              <Btn small variant="danger" onClick={() => patch(c.id, { status: "perdu" })}>Perdu</Btn>
+            </div>
+          );
+        })}
+        {prospects.length === 0 && <div style={{ fontSize: 12, color: C.faint }}>Aucun prospect en cours.</div>}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+        <input style={{ ...inputStyle, flex: "1 1 160px", fontSize: 13 }} placeholder="Nouveau prospect" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
+        <input type="number" style={{ ...inputStyle, width: 100, fontSize: 13 }} placeholder="MRR espéré" value={espere} onChange={(e) => setEspere(e.target.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
+        <Btn small onClick={add}><Plus size={12} />Ajouter</Btn>
+      </div>
+      <div style={{ fontSize: 11, color: C.faint, marginTop: 10 }}>« Signé » passe le prospect en actif avec le MRR espéré et la date du jour. Probabilités : à contacter 10 %, devis 30 %, relance 40 %, négociation 60 %, signature 85 %.</div>
+    </Card>
+  );
+}
+
+/* ============================== REVUE DE LA SEMAINE ============================== */
+const DORMANT_DAYS = 10;
+
+function RevueCard({ data, computed, onNavigate }) {
+  const today = localISO();
+  const now = new Date();
+  const tasks = (data.tasks || []).filter((t) => !t.done);
+  const urgentTasks = tasks.filter((t) => isUrgent(t) && t.important).sort((a, b) => (a.due || "9999").localeCompare(b.due || "9999"));
+  const overdue = tasks.filter((t) => t.due && t.due < today).length;
+  const relances = data.clients.filter((c) => c.status === "prospect" && c.relanceDate && c.relanceDate <= today);
+  const last = {};
+  data.sessions.forEach((s) => (s.clients || []).forEach((x) => { if (s.date && (!last[x.id] || s.date > last[x.id])) last[x.id] = s.date; }));
+  const dormants = (computed.activeClients || []).filter((c) => c.mrr > 0).map((c) => {
+    const ref = [last[c.id], c.lastContact, c.startDate].filter(Boolean).sort().pop();
+    return { c, days: ref ? daysBetween(new Date(`${ref}T12:00:00`), now) : null, hasSession: !!last[c.id] };
+  }).filter((x) => x.days !== null && x.days > DORMANT_DAYS).sort((a, b) => b.days - a.days);
+  const cur = computed.curMonth;
+  const impayes = (data.encaissements || []).filter((e) => !e.paid && (e.month < cur || (e.month === cur && now.getDate() >= 8)));
+  const horizon = addDaysISO(today, 14);
+  const echeances = [];
+  data.clients.filter((c) => c.status !== "perdu").forEach((c) => (c.echeances || []).forEach((e) => { if (e.date && e.date <= horizon && e.date >= addDaysISO(today, -30)) echeances.push({ c, e }); }));
+  echeances.sort((a, b) => a.e.date.localeCompare(b.e.date));
+  const blocks = [
+    { show: urgentTasks.length > 0, title: `Tâches urgentes et importantes (${urgentTasks.length})${overdue ? ` · ${overdue} en retard` : ""}`, go: "taches",
+      items: urgentTasks.slice(0, 5).map((t) => `${t.clientId ? shortName(data.clients.find((c) => c.id === t.clientId)) + " — " : ""}${t.text}${t.due ? ` (${fmtDateFR(t.due)})` : ""}`) },
+    { show: impayes.length > 0, title: `À encaisser (${impayes.length}) · ${euro(impayes.reduce((s, e) => s + (Number(e.amount) || 0), 0))}`, go: "finances",
+      items: impayes.slice(0, 5).map((e) => `${shortName(data.clients.find((c) => c.id === e.clientId)) || e.label || "Sans client"} — ${euro(e.amount)} (${monthLabel(e.month)})`) },
+    { show: relances.length > 0, title: `Relances prospects (${relances.length})`, go: "clients",
+      items: relances.map((c) => `${shortName(c)} — ${stageOf(c).label}, relance prévue le ${fmtDateFR(c.relanceDate)}`) },
+    { show: dormants.length > 0, title: `Clients sans activité depuis plus de ${DORMANT_DAYS} jours (${dormants.length})`, go: "temps",
+      items: dormants.slice(0, 5).map((x) => `${shortName(x.c)} — ${x.days} j${x.hasSession ? " sans session" : ", aucune session saisie"}`) },
+    { show: echeances.length > 0, title: `Échéances clients (${echeances.length})`, go: "clients",
+      items: echeances.slice(0, 5).map(({ c, e }) => `${shortName(c)} — ${e.label} (${fmtDateFR(e.date)})`) },
+  ].filter((b) => b.show);
+  return (
+    <Card>
+      <SectionTitle>Revue de la semaine</SectionTitle>
+      {blocks.length === 0 ? (
+        <div style={{ fontSize: 13, color: C.green }}>Rien d'urgent : pas de tâche critique, d'impayé, de relance ni de client dormant.</div>
+      ) : (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 12 }}>
+          {blocks.map((b) => (
+            <div key={b.title} style={{ background: C.sunken, borderRadius: 10, padding: "10px 12px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: C.ink }}>{b.title}</div>
+                {onNavigate && <button onClick={() => onNavigate(b.go)} aria-label="Ouvrir" style={{ border: "none", background: "transparent", cursor: "pointer", padding: 0 }}><ChevronRight size={15} color={C.faint} /></button>}
+              </div>
+              <ul style={{ margin: "6px 0 0", paddingLeft: 16, fontSize: 12, color: C.ink2, lineHeight: 1.55 }}>
+                {b.items.map((it, i) => <li key={i}>{it}</li>)}
+              </ul>
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 function ReglagesTab({ data, save, lastExport, onBackup }) {
   const [s, setS] = useState(data.settings);
   const [newMonth, setNewMonth] = useState(monthKey(new Date()));
@@ -1836,6 +2638,8 @@ export default function VulpixPilotage() {
     { key: "dashboard", label: "Pilotage", icon: GaugeIcon },
     { key: "clients", label: "Clients", icon: Users },
     { key: "temps", label: "Temps", icon: Clock },
+    { key: "taches", label: "Tâches", icon: Check },
+    { key: "finances", label: "Finances", icon: Wallet },
     { key: "reglages", label: "Réglages", icon: SettingsIcon },
   ];
 
@@ -1915,9 +2719,16 @@ export default function VulpixPilotage() {
           </div>
         )}
 
-        {tab === "dashboard" && <DashboardTab data={data} computed={computed} recos={recos} onToggleReminder={toggleReminder} />}
-        {tab === "clients" && <ClientsTab data={data} save={save} />}
+        {tab === "dashboard" && <DashboardTab data={data} computed={computed} recos={recos} onToggleReminder={toggleReminder} onNavigate={setTab} />}
+        {tab === "clients" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+            <PipelineCard data={data} save={save} computed={computed} />
+            <ClientsTab data={data} save={save} />
+          </div>
+        )}
         {tab === "temps" && <TempsTab data={data} save={save} computed={computed} />}
+        {tab === "taches" && <TachesTab data={data} save={save} />}
+        {tab === "finances" && <FinancesTab data={data} save={save} computed={computed} />}
         {tab === "reglages" && <ReglagesTab data={data} save={save} lastExport={lastExport} onBackup={backupNow} />}
       </div>
 
@@ -1932,8 +2743,8 @@ export default function VulpixPilotage() {
           return (
             <button key={t.key} onClick={() => setTab(t.key)} aria-current={active ? "page" : undefined} style={{
               border: "none", background: "transparent", cursor: "pointer", fontFamily: FONT,
-              display: "flex", flexDirection: "column", alignItems: "center", gap: 3, padding: "6px 10px",
-              fontSize: 11, fontWeight: 500, color: active ? C.ink : C.faint, minWidth: 64,
+              display: "flex", flexDirection: "column", alignItems: "center", gap: 3, padding: "6px 6px",
+              fontSize: 11, fontWeight: 500, color: active ? C.ink : C.faint, minWidth: 52,
             }}>
               <Icon size={20} color={active ? C.orange : C.faint} />
               {t.label}
