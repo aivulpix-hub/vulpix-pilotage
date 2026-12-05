@@ -4,6 +4,7 @@
 //     (protège contre une erreur de saisie ou une donnée corrompue) ;
 //  2. la date du dernier export JSON, pour rappeler de sauvegarder hors du navigateur
 //     (seule protection contre un vidage de cache ou un changement d'appareil).
+import { markDirty } from "./sync.js";
 const STORAGE_KEY = "vulpix-pilotage-data-v1";
 const SNAPSHOTS_KEY = "vulpix-pilotage-snapshots-v1";
 const LAST_EXPORT_KEY = "vulpix-pilotage-last-export";
@@ -25,6 +26,7 @@ export async function saveData(data) {
   const json = JSON.stringify(data);
   localStorage.setItem(STORAGE_KEY, json);
   writeDailySnapshot(json);
+  markDirty();
   return { ok: true };
 }
 

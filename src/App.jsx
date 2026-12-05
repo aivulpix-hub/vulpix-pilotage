@@ -6,9 +6,10 @@ import {
 import * as XLSX from "xlsx";
 import {
   Plus, X, Trash2, Clock, TrendingUp, Users, Settings as SettingsIcon,
-  Download, ChevronRight, Bell, Check, Gauge as GaugeIcon, Wallet, MoreHorizontal,
+  Download, ChevronRight, Bell, Check, Gauge as GaugeIcon, Wallet, MoreHorizontal, Cloud, CloudOff, RefreshCw,
 } from "lucide-react";
 import { loadData, saveData, downloadBackup, getLastExport, listSnapshots, readSnapshot } from "./lib/api.js";
+import { initSync, subscribeSync, getSyncState, syncNow, resolveConflict, signIn, signUp, signOut } from "./lib/sync.js";
 
 /* ============================== TOKENS ============================== */
 const C = {
@@ -169,8 +170,8 @@ function useVulpixData() {
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
+  const fetchData = useCallback(async (silent) => {
+    if (silent !== true) setLoading(true);
     setError(null);
     try {
       const loaded = await loadData();
@@ -482,7 +483,7 @@ function Badge({ children, color, bg }) {
     </span>
   );
 }
-function Btn({ children, onClick, variant = "primary", small, style }) {
+function Btn({ children, onClick, variant = "primary", small, style, type }) {
   const base = {
     cursor: "pointer", fontFamily: FONT, fontWeight: 500,
     fontSize: small ? 12 : 13, padding: small ? "6px 11px" : "9px 15px",
@@ -495,7 +496,7 @@ function Btn({ children, onClick, variant = "primary", small, style }) {
     danger: { background: C.card, color: C.red, border: `1px solid ${C.redBg}` },
   };
   return (
-    <button className="vx-btn" onClick={onClick} style={{ ...base, ...variants[variant], ...style }}>
+    <button type={type || "button"} className="vx-btn" onClick={onClick} style={{ ...base, ...variants[variant], ...style }}>
       {children}
     </button>
   );
@@ -1907,7 +1908,7 @@ function TachesTab({ data, save, notify }) {
         </div>
       </Card>
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(380px, 1fr))", gap: 16 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(380px, 100%), 1fr))", gap: 16 }}>
         {QUADRANTS.map((q) => {
           const list = visible.filter((t) => isUrgent(t) === q.urgent && !!t.important === q.important).sort(sortTasks);
           return (
@@ -2344,7 +2345,7 @@ function SimulateurVL({ data, save, computed }) {
   );
 
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 16 }}>
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(340px, 100%), 1fr))", gap: 16 }}>
       <Card>
         <SectionTitle right={<span style={{ fontSize: 12, color: C.green }}>{savedMsg}</span>}>Hypothèses du foyer</SectionTitle>
         <Slide label="Net imposable Legallais (par an)" value={leg} set={setLeg} min={32000} max={50000} step={100}
@@ -2584,7 +2585,7 @@ function RevueCard({ data, computed, onNavigate }) {
       {blocks.length === 0 ? (
         <div style={{ fontSize: 13, color: C.green }}>Rien d'urgent : pas de tâche critique, d'impayé, de relance ni de client dormant.</div>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(280px, 100%), 1fr))", gap: 12 }}>
           {blocks.map((b) => (
             <div key={b.title} style={{ background: C.sunken, borderRadius: 10, padding: "10px 12px" }}>
               <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
@@ -2843,7 +2844,83 @@ function ProgressStrip({ data, onNavigate }) {
   );
 }
 
-function ReglagesTab({ data, save, lastExport, onBackup }) {
+function useSync() {
+  const [st, setSt] = useState(getSyncState());
+  useEffect(() => subscribeSync(setSt), []);
+  return st;
+}
+
+function SyncDot({ sync }) {
+  const map = {
+    off: { c: C.faint, t: "Synchro désactivée", I: CloudOff },
+    idle: { c: C.green, t: "Synchronisé", I: Cloud },
+    syncing: { c: C.orange, t: "Synchronisation…", I: RefreshCw },
+    error: { c: C.red, t: "Erreur de synchro", I: CloudOff },
+    conflict: { c: C.red, t: "Choix requis", I: CloudOff },
+  };
+  const m = map[sync.status] || map.off;
+  const I = m.I;
+  return <span title={m.t} aria-label={m.t} style={{ display: "inline-flex", alignItems: "center", padding: 6 }}><I size={16} color={m.c} /></span>;
+}
+
+function ConflictModal({ sync }) {
+  const c = sync.conflict;
+  if (!c) return null;
+  const line = (s) => s ? `${s.clients} clients · ${s.tasks} tâches en cours · ${s.projects} chantiers` : "—";
+  const big = { width: "100%", minHeight: 48, borderRadius: 12, border: `1px solid ${C.line}`, background: C.card, fontFamily: FONT, fontSize: 14, fontWeight: 600, cursor: "pointer", padding: "10px 14px", textAlign: "left" };
+  return (
+    <div role="dialog" aria-modal="true" style={{ position: "fixed", inset: 0, background: "rgba(10,12,30,.5)", zIndex: 80, display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
+      <div style={{ background: C.card, width: "100%", maxWidth: 480, borderRadius: "18px 18px 0 0", padding: "20px 18px calc(20px + env(safe-area-inset-bottom))", display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ fontSize: 17, fontWeight: 700 }}>Deux versions différentes</div>
+        <div style={{ fontSize: 13, color: C.gray, lineHeight: 1.5 }}>Cet appareil et le cloud n'ont pas les mêmes données. Choisis celle à garder : l'autre sera remplacée (une copie de sécurité reste dans ce navigateur).</div>
+        <button style={big} onClick={() => resolveConflict("remote")}>Garder le cloud<div style={{ fontWeight: 400, fontSize: 12, color: C.gray }}>{line(c.remoteSummary)}</div></button>
+        <button style={big} onClick={() => resolveConflict("local")}>Garder cet appareil<div style={{ fontWeight: 400, fontSize: 12, color: C.gray }}>{line(c.localSummary)}</div></button>
+      </div>
+    </div>
+  );
+}
+
+function SyncCard({ sync }) {
+  const [email, setEmail] = useState("");
+  const [pw, setPw] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const run = async (fn, okMsg) => {
+    setBusy(true); setMsg("");
+    try { const r = await fn(); setMsg(typeof okMsg === "function" ? okMsg(r) : okMsg || ""); } catch (e) { setMsg(e.message || "Erreur"); }
+    setBusy(false);
+  };
+  const fld = { ...inputStyle, minHeight: 46, fontSize: 16 };
+  return (
+    <Card>
+      <SectionTitle>Synchronisation (PC + téléphone)</SectionTitle>
+      {sync.email ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ fontSize: 13, color: C.gray, lineHeight: 1.55 }}>
+            Connecté : <b style={{ color: C.ink }}>{sync.email}</b>. {sync.status === "error" ? `Erreur : ${sync.error}` : sync.lastSync ? `Dernière synchro à ${sync.lastSync.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}.` : ""}
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <Btn small onClick={() => syncNow()}><RefreshCw size={13} />Synchroniser maintenant</Btn>
+            <Btn small variant="ghost" onClick={() => signOut()}>Se déconnecter</Btn>
+          </div>
+        </div>
+      ) : (
+        <form onSubmit={(e) => { e.preventDefault(); run(() => signIn(email, pw)); }} style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 420 }}>
+          <div style={{ fontSize: 13, color: C.gray, lineHeight: 1.55 }}>Connecte-toi avec le même compte sur chaque appareil : tes données sont partagées et privées. Première fois : « Créer le compte », puis valide l'e-mail reçu.</div>
+          <input style={fld} type="email" autoComplete="email" placeholder="E-mail" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <input style={fld} type="password" autoComplete="current-password" placeholder="Mot de passe (8 caractères min.)" value={pw} onChange={(e) => setPw(e.target.value)} />
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <Btn type="submit" onClick={() => {}} style={{ minHeight: 46 }}>{busy ? "…" : "Se connecter"}</Btn>
+            <Btn variant="ghost" style={{ minHeight: 46 }} onClick={() => run(() => signUp(email, pw), (hasSession) => hasSession ? "Compte créé et connecté." : "Compte créé : clique sur le lien reçu par e-mail, puis reviens ici et connecte-toi.")}>Créer le compte</Btn>
+          </div>
+          {msg && <div role="status" style={{ fontSize: 13, color: C.orangeText }}>{msg}</div>}
+        </form>
+      )}
+    </Card>
+  );
+}
+
+function ReglagesTab({ data, save, lastExport, onBackup, sync }) {
   const [s, setS] = useState(data.settings);
   const [newMonth, setNewMonth] = useState(monthKey(new Date()));
   const [newMrr, setNewMrr] = useState(data.mrrHistory[data.mrrHistory.length - 1]?.mrr || 0);
@@ -2908,6 +2985,7 @@ function ReglagesTab({ data, save, lastExport, onBackup }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <SyncCard sync={sync} />
       <Card>
         <SectionTitle right={<Btn small onClick={onBackup}><Download size={13} />Sauvegarder maintenant</Btn>}>Sauvegardes</SectionTitle>
         <p style={{ margin: "0 0 14px", fontSize: 13, color: C.gray, lineHeight: 1.55, maxWidth: 620 }}>
@@ -3069,7 +3147,9 @@ function ReglagesTab({ data, save, lastExport, onBackup }) {
 
 /* ============================== APP ============================== */
 export default function VulpixPilotage() {
-  const { data, loading, save, lastSaved, error, saving } = useVulpixData();
+  const { data, loading, save, lastSaved, error, saving, refetch } = useVulpixData();
+  const sync = useSync();
+  useEffect(() => { initSync(() => refetch(true)); }, [refetch]);
   const [tab, setTab] = useState("dashboard");
   const [lastExport, setLastExport] = useState(() => getLastExport());
   const computed = useComputed(data);
@@ -3132,7 +3212,7 @@ export default function VulpixPilotage() {
   ];
 
   const daysSinceExport = lastExport ? Math.floor((Date.now() - lastExport.getTime()) / 86400000) : null;
-  const backupDue = daysSinceExport === null || daysSinceExport >= 7;
+  const backupDue = !sync.email && (daysSinceExport === null || daysSinceExport >= 7);
   const backupNow = () => { downloadBackup(data); setLastExport(getLastExport()); };
 
   return (
@@ -3153,7 +3233,11 @@ export default function VulpixPilotage() {
           .vx-bottomnav { display: flex; }
           .vx-fab { right: 16px; bottom: calc(80px + env(safe-area-inset-bottom)); }
           .vx-toast { bottom: calc(144px + env(safe-area-inset-bottom)); }
-          .vx-main { padding-bottom: 96px !important; }
+          .vx-main { padding-bottom: 96px !important; padding-left: 14px !important; padding-right: 14px !important; }
+          .vx-app button.vx-btn { min-height: 44px; padding-left: 16px; padding-right: 16px; font-size: 14px; }
+          .vx-app input:not([type=checkbox]):not([type=radio]), .vx-app select { min-height: 44px; font-size: 16px !important; }
+          .vx-app input[type=checkbox] { width: 22px; height: 22px; }
+          .vx-bottomnav button { min-height: 56px; }
           .vx-stats { grid-template-columns: repeat(2, 1fr) !important; }
           .vx-stat:nth-child(3) { border-left: none !important; }
           .vx-gauges { flex-wrap: nowrap !important; gap: 14px !important; }
@@ -3170,7 +3254,7 @@ export default function VulpixPilotage() {
           <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
             <img src="/favicon.png" alt="" width={34} height={34} style={{ borderRadius: 9, display: "block" }} />
             <div>
-              <div style={{ fontSize: 16, fontWeight: 600, letterSpacing: "-0.01em", lineHeight: 1.2 }}>Vulpix</div>
+              <div style={{ fontSize: 16, fontWeight: 600, letterSpacing: "-0.01em", lineHeight: 1.2, display: "flex", alignItems: "center", gap: 4 }}>Vulpix<SyncDot sync={sync} /></div>
               <div style={{ fontSize: 12, color: C.faint }}>
                 {saving ? "Enregistrement…" : lastSaved ? `Enregistré à ${lastSaved.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}` : "Pilotage"}
               </div>
@@ -3223,7 +3307,7 @@ export default function VulpixPilotage() {
         {tab === "temps" && <TempsTab data={data} save={save} computed={computed} />}
         {tab === "taches" && <TachesTab data={data} save={save} notify={notify} />}
         {tab === "finances" && <FinancesTab data={data} save={save} computed={computed} />}
-        {tab === "reglages" && <ReglagesTab data={data} save={save} lastExport={lastExport} onBackup={backupNow} />}
+        {tab === "reglages" && <ReglagesTab data={data} save={save} lastExport={lastExport} onBackup={backupNow} sync={sync} />}
       </div>
 
       <nav className="vx-bottomnav" style={{
@@ -3249,6 +3333,7 @@ export default function VulpixPilotage() {
 
       <QuickAddFab data={data} save={save} notify={notify} />
       <Toast toast={toast} onUndo={undoToast} onClose={() => setToast(null)} />
+      <ConflictModal sync={sync} />
     </div>
   );
 }
