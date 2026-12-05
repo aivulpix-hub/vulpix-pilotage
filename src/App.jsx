@@ -183,6 +183,7 @@ function useVulpixData() {
         tasks: loaded.tasks || [],
         taskTemplates: loaded.taskTemplates || [],
         encaissements: loaded.encaissements || [],
+        projects: loaded.projects || [],
         caHistory: loaded.caHistory || [],
         settings: {
           ...defaultSettings,
@@ -2334,6 +2335,7 @@ function RevueCard({ data, computed, onNavigate }) {
     const ref = [last[c.id], c.lastContact, c.startDate].filter(Boolean).sort().pop();
     return { c, days: ref ? daysBetween(new Date(`${ref}T12:00:00`), now) : null, hasSession: !!last[c.id] };
   }).filter((x) => x.days !== null && x.days > DORMANT_DAYS).sort((a, b) => b.days - a.days);
+  const chantiers = (data.projects || []).filter((p) => nextStep(p)).sort((a, b) => projectPct(b) - projectPct(a));
   const cur = computed.curMonth;
   const impayes = (data.encaissements || []).filter((e) => !e.paid && (e.month < cur || (e.month === cur && now.getDate() >= 8)));
   const horizon = addDaysISO(today, 14);
@@ -2345,6 +2347,8 @@ function RevueCard({ data, computed, onNavigate }) {
       items: urgentTasks.slice(0, 5).map((t) => `${t.clientId ? shortName(data.clients.find((c) => c.id === t.clientId)) + " — " : ""}${t.text}${t.due ? ` (${fmtDateFR(t.due)})` : ""}`) },
     { show: impayes.length > 0, title: `À encaisser (${impayes.length}) · ${euro(impayes.reduce((s, e) => s + (Number(e.amount) || 0), 0))}`, go: "finances",
       items: impayes.slice(0, 5).map((e) => `${shortName(data.clients.find((c) => c.id === e.clientId)) || e.label || "Sans client"} — ${euro(e.amount)} (${monthLabel(e.month)})`) },
+    { show: chantiers.length > 0, title: `Chantiers en cours (${chantiers.length})`, go: "clients",
+      items: chantiers.slice(0, 5).map((p) => `${shortName(data.clients.find((c) => c.id === p.clientId)) || "Sans client"} — ${p.title} : ${projectPct(p)} % (prochaine : ${nextStep(p).label})`) },
     { show: relances.length > 0, title: `Relances prospects (${relances.length})`, go: "clients",
       items: relances.map((c) => `${shortName(c)} — ${stageOf(c).label}, relance prévue le ${fmtDateFR(c.relanceDate)}`) },
     { show: dormants.length > 0, title: `Clients sans activité depuis plus de ${DORMANT_DAYS} jours (${dormants.length})`, go: "temps",
@@ -2372,6 +2376,136 @@ function RevueCard({ data, computed, onNavigate }) {
           ))}
         </div>
       )}
+    </Card>
+  );
+}
+
+/* ============================== CHANTIERS CLIENTS (BARRES D'AVANCEMENT) ============================== */
+const PROJECT_TEMPLATES = [
+  { key: "site", label: "Site web + référencement", steps: [["Création du site", 50], ["Transfert du domaine", 20], ["Search Console et sitemap", 30]] },
+  { key: "gbp", label: "Fiche Google Business Profile", steps: [["Création ou revendication de la fiche", 40], ["Optimisation (catégories, photos, description)", 40], ["Premiers avis clients", 20]] },
+  { key: "social", label: "Lancement réseaux sociaux", steps: [["Accès aux pages", 20], ["Charte et canevas", 25], ["Premiers posts publiés", 35], ["Validation du client", 20]] },
+  { key: "ads", label: "Campagne Meta Ads", steps: [["Brief et budget", 20], ["Créations", 30], ["Paramétrage", 20], ["Mise en ligne", 15], ["Bilan", 15]] },
+  { key: "vide", label: "Chantier vide (je définis les étapes)", steps: [] },
+];
+const projectPct = (p) => {
+  const tot = (p.steps || []).reduce((s, x) => s + (Number(x.weight) || 0), 0);
+  if (!tot) return 0;
+  return Math.round(((p.steps || []).filter((x) => x.done).reduce((s, x) => s + (Number(x.weight) || 0), 0) / tot) * 100);
+};
+// Code couleur de l'avancement : rouge < 34 %, orange 34-66 %, jaune 67-99 %, vert = terminé
+const pctColor = (pct) => (pct >= 100 ? C.zGreen : pct >= 67 ? "#F2C230" : pct >= 34 ? C.zOrange : C.zRed);
+const pctText = (pct) => (pct >= 100 ? C.green : pct >= 67 ? "#8A6500" : pct >= 34 ? C.orangeText : C.red);
+const nextStep = (p) => (p.steps || []).find((x) => !x.done);
+
+function ProgressBar({ project }) {
+  const tot = project.steps.reduce((s, x) => s + (Number(x.weight) || 0), 0) || 1;
+  const pct = projectPct(project);
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 160 }}>
+      <div style={{ display: "flex", gap: 2, flex: 1, height: 10 }}>
+        {project.steps.length === 0 && <div style={{ flex: 1, background: C.line, borderRadius: 5 }} />}
+        {project.steps.map((x) => (
+          <div key={x.id} title={`${x.label} · ${x.weight}%`} style={{ flex: Math.max(1, Number(x.weight) || 0) / tot, background: x.done ? pctColor(pct) : C.line, borderRadius: 5, transition: "background .2s" }} />
+        ))}
+      </div>
+      <b style={{ fontSize: 13, color: pct === 0 ? C.gray : pctText(pct), minWidth: 38, textAlign: "right" }}>{pct} %</b>
+    </div>
+  );
+}
+
+function ProjetsCard({ data, save }) {
+  const projects = data.projects || [];
+  const [clientId, setClientId] = useState("");
+  const [tpl, setTpl] = useState("site");
+  const [title, setTitle] = useState("");
+  const [hideDone, setHideDone] = useState(false);
+  const [newStep, setNewStep] = useState({});
+  const setProjects = (next) => save({ ...data, projects: next });
+  const patchProject = (id, fn) => setProjects(projects.map((p) => (p.id === id ? fn(p) : p)));
+  const clients = data.clients.filter((c) => c.status === "actif" || c.status === "prospect");
+
+  const create = () => {
+    const t = PROJECT_TEMPLATES.find((x) => x.key === tpl);
+    setProjects([...projects, {
+      id: uid(), clientId: clientId || null, title: title.trim() || t.label, createdAt: new Date().toISOString(),
+      steps: t.steps.map(([label, weight]) => ({ id: uid(), label, weight, done: false, doneDate: "" })),
+    }]);
+    setTitle("");
+  };
+  const toggle = (p, sid) => patchProject(p.id, (q) => ({ ...q, steps: q.steps.map((x) => (x.id === sid ? { ...x, done: !x.done, doneDate: !x.done ? localISO() : "" } : x)) }));
+  const addStep = (p) => {
+    const label = (newStep[p.id] || "").trim();
+    if (!label) return;
+    patchProject(p.id, (q) => ({ ...q, steps: [...q.steps, { id: uid(), label, weight: 10, done: false, doneDate: "" }] }));
+    setNewStep({ ...newStep, [p.id]: "" });
+  };
+
+  const sorted = [...projects].sort((a, b) => projectPct(a) - projectPct(b));
+  const visible = sorted.filter((p) => !hideDone || projectPct(p) < 100 || p.steps.length === 0);
+  const doneCount = projects.filter((p) => p.steps.length > 0 && projectPct(p) === 100).length;
+
+  return (
+    <Card>
+      <SectionTitle right={doneCount > 0 ? (
+        <label style={{ fontSize: 12, color: C.gray, display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
+          <input type="checkbox" checked={hideDone} onChange={(e) => setHideDone(e.target.checked)} />Masquer les terminés ({doneCount})
+        </label>
+      ) : null}>Chantiers en cours</SectionTitle>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {visible.length === 0 && <div style={{ fontSize: 12, color: C.faint }}>Aucun chantier. Crée-en un ci-dessous : il se découpe en étapes, et la barre monte quand tu les coches.</div>}
+        {visible.map((p) => {
+          const cl = data.clients.find((c) => c.id === p.clientId);
+          const nx = nextStep(p);
+          const pct = projectPct(p);
+          return (
+            <details key={p.id} style={{ background: C.sunken, borderRadius: 10, padding: "10px 12px", borderLeft: `4px solid ${pct === 0 ? C.line : pctColor(pct)}` }}>
+              <summary style={{ cursor: "pointer", listStyle: "none" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", fontSize: 13, marginBottom: 6 }}>
+                  <span><b>{cl ? shortName(cl) : "Sans client"}</b> <span style={{ color: C.gray }}>· {p.title}</span></span>
+                  <span style={{ fontSize: 12, color: pct === 100 ? C.green : C.gray }}>{pct === 100 ? "✓ Terminé" : nx ? `Prochaine étape : ${nx.label}` : "Aucune étape"}</span>
+                </div>
+                <ProgressBar project={p} />
+              </summary>
+              <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+                {p.steps.map((x) => (
+                  <div key={x.id} style={{ display: "flex", gap: 8, alignItems: "center", background: C.card, borderRadius: 8, padding: "6px 10px" }}>
+                    <input type="checkbox" checked={!!x.done} onChange={() => toggle(p, x.id)} aria-label="Étape terminée" />
+                    <input style={{ ...inputStyle, flex: 1, fontSize: 12, padding: "4px 8px", border: "none", background: "transparent", textDecoration: x.done ? "line-through" : "none", color: x.done ? C.gray : C.ink }}
+                      value={x.label} onChange={(e) => patchProject(p.id, (q) => ({ ...q, steps: q.steps.map((s) => (s.id === x.id ? { ...s, label: e.target.value } : s)) }))} />
+                    {x.done && x.doneDate && <span style={{ fontSize: 11, color: C.faint }}>{fmtDateFR(x.doneDate)}</span>}
+                    <input type="number" min={1} style={{ ...inputStyle, width: 58, fontSize: 12, padding: "4px 6px" }} value={x.weight}
+                      onChange={(e) => patchProject(p.id, (q) => ({ ...q, steps: q.steps.map((s) => (s.id === x.id ? { ...s, weight: parseFloat(e.target.value) || 0 } : s)) }))} aria-label="Poids de l'étape (%)" title="Poids de l'étape" />
+                    <button aria-label="Supprimer l'étape" onClick={() => patchProject(p.id, (q) => ({ ...q, steps: q.steps.filter((s) => s.id !== x.id) }))} style={{ border: "none", background: "transparent", cursor: "pointer" }}><X size={13} color={C.gray} /></button>
+                  </div>
+                ))}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input style={{ ...inputStyle, flex: "1 1 180px", fontSize: 12 }} placeholder="Ajouter une étape" value={newStep[p.id] || ""} onChange={(e) => setNewStep({ ...newStep, [p.id]: e.target.value })} onKeyDown={(e) => e.key === "Enter" && addStep(p)} />
+                  <Btn small variant="ghost" onClick={() => addStep(p)}><Plus size={12} />Étape</Btn>
+                  <Btn small variant="danger" onClick={() => setProjects(projects.filter((x) => x.id !== p.id))}><Trash2 size={12} />Supprimer le chantier</Btn>
+                </div>
+                <div style={{ fontSize: 11, color: C.faint }}>Le poids de chaque étape sert au calcul : la barre vaut la somme des poids des étapes cochées, rapportée au total.</div>
+              </div>
+            </details>
+          );
+        })}
+      </div>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: C.gray, marginTop: 12 }}>
+        {[["Rouge", C.zRed, "moins de 34 %"], ["Orange", C.zOrange, "34 à 66 %"], ["Jaune", "#F2C230", "67 à 99 %"], ["Vert", C.zGreen, "terminé"]].map(([n, col, t]) => (
+          <span key={n} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><span style={{ width: 10, height: 10, borderRadius: 3, background: col }} />{n} : {t}</span>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 14 }}>
+        <select style={{ ...inputStyle, fontSize: 13 }} value={clientId} onChange={(e) => setClientId(e.target.value)} aria-label="Client du chantier">
+          <option value="">Sans client</option>
+          {clients.map((c) => <option key={c.id} value={c.id}>{shortName(c)}</option>)}
+        </select>
+        <select style={{ ...inputStyle, fontSize: 13 }} value={tpl} onChange={(e) => setTpl(e.target.value)} aria-label="Modèle de chantier">
+          {PROJECT_TEMPLATES.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
+        </select>
+        <input style={{ ...inputStyle, flex: "1 1 160px", fontSize: 13 }} placeholder="Titre (facultatif)" value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={(e) => e.key === "Enter" && create()} />
+        <Btn small onClick={create}><Plus size={12} />Créer le chantier</Btn>
+      </div>
     </Card>
   );
 }
@@ -2722,6 +2856,7 @@ export default function VulpixPilotage() {
         {tab === "dashboard" && <DashboardTab data={data} computed={computed} recos={recos} onToggleReminder={toggleReminder} onNavigate={setTab} />}
         {tab === "clients" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+            <ProjetsCard data={data} save={save} />
             <PipelineCard data={data} save={save} computed={computed} />
             <ClientsTab data={data} save={save} />
           </div>
