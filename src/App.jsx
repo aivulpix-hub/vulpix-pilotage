@@ -6,7 +6,7 @@ import {
 import * as XLSX from "xlsx";
 import {
   Plus, X, Trash2, Clock, TrendingUp, Users, Settings as SettingsIcon,
-  Download, ChevronRight, Bell, Check, Gauge as GaugeIcon, Wallet,
+  Download, ChevronRight, Bell, Check, Gauge as GaugeIcon, Wallet, MoreHorizontal,
 } from "lucide-react";
 import { loadData, saveData, downloadBackup, getLastExport, listSnapshots, readSnapshot } from "./lib/api.js";
 
@@ -774,7 +774,7 @@ function TempsClientCard({ data, computed }) {
   );
 }
 
-function DashboardTab({ data, computed, recos, onToggleReminder, onNavigate }) {
+function DashboardTab({ data, computed, recos, onToggleReminder, onNavigate, save, notify }) {
   const tjmMax = Math.max(80, data.settings.tjmSeuils[2] * 1.5); // échelle fixe : au-delà, l'aiguille reste en butée
   const tjmZone = zoneColorForTJM(computed.tjmHoraire, data.settings.tjmSeuils);
   const [s0, s1, s2] = data.settings.tjmSeuils;
@@ -783,6 +783,7 @@ function DashboardTab({ data, computed, recos, onToggleReminder, onNavigate }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+      <FocusCard data={data} save={save} notify={notify} onNavigate={onNavigate} />
       <RevueCard data={data} computed={computed} onNavigate={onNavigate} />
       {/* JAUGES + INDICATEURS */}
       <Card style={{ padding: "22px 24px 20px" }}>
@@ -908,7 +909,7 @@ const STATUS_STYLE = {
   perdu: { bg: C.redBg, text: C.red, label: "Perdu" },
 };
 
-function ClientDrawer({ client, onSave, onClose, onDelete }) {
+function ClientDrawer({ client, onSave, onClose, onDelete, data, save, notify }) {
   const [c, setC] = useState(client);
   const set = (k, v) => setC((prev) => ({ ...prev, [k]: v }));
 
@@ -937,6 +938,8 @@ function ClientDrawer({ client, onSave, onClose, onDelete }) {
           <div style={{ fontSize: 16, fontWeight: 600, color: C.ink }}>{client.id ? "Fiche client" : "Nouveau contact"}</div>
           <button onClick={onClose} style={{ border: "none", background: "transparent", cursor: "pointer" }}><X size={18} /></button>
         </div>
+
+        {client.id && data && <ClientOverview client={client} data={data} save={save} notify={notify} />}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <Field label="Nom / entreprise">
@@ -1031,7 +1034,7 @@ function ClientDrawer({ client, onSave, onClose, onDelete }) {
   );
 }
 
-function ClientsTab({ data, save }) {
+function ClientsTab({ data, save, notify }) {
   const [filter, setFilter] = useState("tous");
   const [editing, setEditing] = useState(null);
 
@@ -1179,7 +1182,7 @@ function ClientsTab({ data, save }) {
       </div>
 
       {editing && (
-        <ClientDrawer client={editing} onSave={upsert} onClose={() => setEditing(null)} onDelete={remove} />
+        <ClientDrawer client={editing} onSave={upsert} onClose={() => setEditing(null)} onDelete={remove} data={data} save={save} notify={notify} />
       )}
     </div>
   );
@@ -1719,7 +1722,94 @@ function RecurringCard({ data, save }) {
   );
 }
 
-function TachesTab({ data, save }) {
+/* ============================== DATES RAPIDES, AJOUT RAPIDE, ANNULATION ============================== */
+const chipStyle = (on) => ({
+  cursor: "pointer", fontFamily: FONT, fontSize: 12, padding: "5px 10px", borderRadius: 999,
+  border: `1px solid ${on ? C.orange : C.line}`, background: on ? C.orangeBg : C.card, color: on ? C.orangeText : C.gray,
+});
+const nextMondayISO = () => { const d = new Date(); d.setDate(d.getDate() + (((8 - d.getDay()) % 7) || 7)); return localISO(d); };
+
+function DateChips({ value, onChange }) {
+  const today = localISO();
+  const opts = [["Aujourd'hui", today], ["Demain", addDaysISO(today, 1)], ["Lundi", nextMondayISO()], ["+1 sem.", addDaysISO(today, 7)]]
+    .filter(([, v], i, arr) => arr.findIndex(([, w]) => w === v) === i);
+  return (
+    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+      {opts.map(([l, v]) => <button type="button" key={l} onClick={() => onChange(value === v ? "" : v)} style={chipStyle(value === v)}>{l}</button>)}
+      <input type="date" value={value || ""} onChange={(e) => onChange(e.target.value)} style={{ ...inputStyle, width: "auto", fontSize: 12, padding: "4px 8px" }} aria-label="Autre date" />
+    </div>
+  );
+}
+
+function Toast({ toast, onUndo, onClose }) {
+  if (!toast) return null;
+  return (
+    <div className="vx-toast" role="status" style={{ background: C.ink, color: "#fff", borderRadius: 12, padding: "10px 14px", fontSize: 13, display: "flex", gap: 14, alignItems: "center", boxShadow: "0 8px 24px rgba(0,0,0,0.25)", maxWidth: "min(460px, calc(100vw - 24px))" }}>
+      <span style={{ flex: 1 }}>{toast.msg}</span>
+      {toast.undoFn && <button onClick={onUndo} style={{ border: "none", background: "transparent", color: "#FFB066", fontWeight: 600, cursor: "pointer", fontFamily: FONT, fontSize: 13 }}>Annuler</button>}
+      <button onClick={onClose} aria-label="Fermer" style={{ border: "none", background: "transparent", cursor: "pointer", padding: 0 }}><X size={14} color="#fff" /></button>
+    </div>
+  );
+}
+
+// Bouton « + » toujours disponible : ajouter une tâche en deux gestes depuis n'importe quel onglet.
+function QuickAddFab({ data, save, notify }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState("");
+  const [clientId, setClientId] = useState(() => lsGet("vp-task-client"));
+  const [due, setDue] = useState("");
+  const [urgent, setUrgent] = useState(false);
+  const [important, setImportant] = useState(true);
+  useEffect(() => {
+    if (!open) return undefined;
+    const h = (e) => { if (e.key === "Escape") setOpen(false); };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [open]);
+  const pickDue = (v) => { setDue(v); if (v && v <= addDaysISO(localISO(), 2)) setUrgent(true); };
+  const add = () => {
+    if (!text.trim()) return;
+    const t = { id: uid(), text: text.trim(), clientId: clientId || null, due: due || "", urgent, important, done: false, sent: false, createdAt: new Date().toISOString() };
+    save({ ...data, tasks: [...(data.tasks || []), t] });
+    lsSet("vp-task-client", clientId);
+    notify("Tâche ajoutée", (d) => ({ ...d, tasks: (d.tasks || []).filter((x) => x.id !== t.id) }));
+    setText(""); setDue(""); setUrgent(false); setImportant(true); setOpen(false);
+  };
+  const toggle = (on, color, bg) => ({ cursor: "pointer", fontFamily: FONT, fontSize: 12, fontWeight: 500, padding: "6px 12px", borderRadius: 10, border: `1px solid ${on ? color : C.line}`, background: on ? bg : C.card, color: on ? color : C.gray });
+  return (
+    <>
+      <button className="vx-fab" onClick={() => setOpen(true)} aria-label="Ajouter une tâche" title="Ajouter une tâche" style={{ width: 52, height: 52, borderRadius: 26, border: "none", background: C.ink, color: "#fff", cursor: "pointer", boxShadow: "0 8px 22px rgba(0,0,0,0.28)", display: open ? "none" : "flex", alignItems: "center", justifyContent: "center" }}>
+        <Plus size={24} />
+      </button>
+      {open && (
+        <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(26,26,46,0.4)", zIndex: 55, display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", width: "min(520px, 100%)", borderRadius: "18px 18px 0 0", padding: "18px 18px calc(18px + env(safe-area-inset-bottom))", display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ fontSize: 15, fontWeight: 600 }}>Nouvelle tâche</div>
+              <button onClick={() => setOpen(false)} aria-label="Fermer" style={{ border: "none", background: "transparent", cursor: "pointer" }}><X size={18} /></button>
+            </div>
+            <input autoFocus style={inputStyle} placeholder="Que faut-il faire ?" value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
+            <select style={inputStyle} value={clientId} onChange={(e) => setClientId(e.target.value)} aria-label="Client">
+              <option value="">Aucun client</option>
+              {data.clients.filter((c) => c.status !== "perdu").map((c) => <option key={c.id} value={c.id}>{shortName(c)}</option>)}
+            </select>
+            <DateChips value={due} onChange={pickDue} />
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <button type="button" onClick={() => setUrgent(!urgent)} style={toggle(urgent, C.red, C.redBg)}>Urgent</button>
+              <button type="button" onClick={() => setImportant(!important)} style={toggle(important, C.blue, C.blueBg)}>Important</button>
+              <div style={{ flex: 1 }} />
+              <Btn onClick={add}><Plus size={13} />Ajouter</Btn>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+const quadrantOf = (t) => QUADRANTS.find((q) => q.urgent === isUrgent(t) && q.important === !!t.important);
+
+function TachesTab({ data, save, notify }) {
   const [text, setText] = useState("");
   const [clientId, setClientId] = useState(() => lsGet("vp-task-client"));
   const [due, setDue] = useState("");
@@ -1728,6 +1818,8 @@ function TachesTab({ data, save }) {
   const [filter, setFilter] = useState("tous");
   const [showDone, setShowDone] = useState(false);
   const [copied, setCopied] = useState("");
+  const [menuId, setMenuId] = useState(null);
+  const [overKey, setOverKey] = useState(null);
   const inputRef = useRef(null);
 
   const tasks = data.tasks || [];
@@ -1742,16 +1834,30 @@ function TachesTab({ data, save }) {
     if (inputRef.current) inputRef.current.focus();
   };
   const patch = (id, p) => setTasks(tasks.map((t) => (t.id === id ? { ...t, ...p } : t)));
-  const remove = (id) => setTasks(tasks.filter((t) => t.id !== id));
+  const toggleDone = (t) => {
+    const done = !t.done;
+    save(applyTaskDone(data, t, done));
+    if (done) notify("Tâche terminée", (d) => applyTaskDone(d, t, false));
+  };
+  const removeTask = (t) => {
+    setTasks(tasks.filter((x) => x.id !== t.id));
+    setMenuId(null);
+    notify("Tâche supprimée", (d) => ({ ...d, tasks: [...(d.tasks || []), t] }));
+  };
+  const moveTo = (t, key) => {
+    const q = QUADRANTS.find((x) => x.key === key);
+    if (!q || (q.urgent === isUrgent(t) && q.important === !!t.important)) return;
+    patch(t.id, { urgent: q.urgent, important: q.important });
+    if (!q.urgent && t.due && t.due <= addDaysISO(localISO(), 2)) notify("L'échéance est proche : la tâche reste urgente. Change son échéance pour la déplacer.");
+  };
 
   const today = localISO();
   const visible = tasks.filter((t) => (filter === "tous" || (filter === "aucun" ? !t.clientId : t.clientId === filter)) && (showDone || !t.done));
   const sortTasks = (a, b) => (a.due || "9999").localeCompare(b.due || "9999");
   const pending = tasks.filter((t) => !t.done);
   const toSend = pending.filter((t) => !t.sent);
-  const quadrantLabel = (t) => QUADRANTS.find((q) => q.urgent === isUrgent(t) && q.important === !!t.important).title;
   const copyForTasks = async () => {
-    const lines = toSend.map((t) => `- ${t.clientId ? `[${clientName(t.clientId)}] ` : ""}${t.text}${t.due ? ` | échéance ${t.due}` : ""} | ${quadrantLabel(t)}`);
+    const lines = toSend.map((t) => `- ${t.clientId ? `[${clientName(t.clientId)}] ` : ""}${t.text}${t.due ? ` | échéance ${t.due}` : ""} | ${quadrantOf(t).title}`);
     const out = `Tâches Vulpix à créer dans Google Tasks (${lines.length}) :\n${lines.join("\n")}`;
     try {
       await navigator.clipboard.writeText(out);
@@ -1782,12 +1888,12 @@ function TachesTab({ data, save }) {
             <option value="">Aucun client</option>
             {activeClients.map((c) => <option key={c.id} value={c.id}>{shortName(c)}</option>)}
           </select>
-          <input type="date" style={inputStyle} value={due} onChange={(e) => pickDue(e.target.value)} aria-label="Échéance" />
           <button type="button" onClick={() => setUrgent(!urgent)} style={toggleStyle(urgent, C.red, C.redBg)}>Urgent</button>
           <button type="button" onClick={() => setImportant(!important)} style={toggleStyle(important, C.blue, C.blueBg)}>Important</button>
           <Btn onClick={addTask}><Plus size={13} />Ajouter</Btn>
         </div>
-        <div style={{ fontSize: 11, color: C.faint, marginTop: 8 }}>Le client choisi reste sélectionné pour enchaîner. Une échéance dans moins de 3 jours rend la tâche urgente automatiquement.</div>
+        <div style={{ marginTop: 10 }}><DateChips value={due} onChange={pickDue} /></div>
+        <div style={{ fontSize: 11, color: C.faint, marginTop: 8 }}>Le client choisi reste sélectionné pour enchaîner. Une échéance dans moins de 3 jours rend la tâche urgente automatiquement. Glisse une tâche dans une autre case, ou ouvre « ⋯ » pour la déplacer.</div>
         <div style={{ display: "flex", gap: 8, marginTop: 10, alignItems: "center", flexWrap: "wrap" }}>
           <select style={{ ...inputStyle, fontSize: 12 }} value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filtrer par client">
             <option value="tous">Tous les clients</option>
@@ -1805,45 +1911,181 @@ function TachesTab({ data, save }) {
         {QUADRANTS.map((q) => {
           const list = visible.filter((t) => isUrgent(t) === q.urgent && !!t.important === q.important).sort(sortTasks);
           return (
-            <Card key={q.key} style={{ padding: 16 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 600, color: q.color }}>{q.title}</div>
-                  <div style={{ fontSize: 11, color: C.faint }}>{q.sub}</div>
+            <div key={q.key}
+              onDragOver={(e) => { e.preventDefault(); setOverKey(q.key); }}
+              onDragLeave={() => setOverKey((k) => (k === q.key ? null : k))}
+              onDrop={(e) => { e.preventDefault(); setOverKey(null); const t = tasks.find((x) => x.id === e.dataTransfer.getData("text/plain")); if (t) moveTo(t, q.key); }}
+              style={{ outline: overKey === q.key ? `2px dashed ${q.color}` : "2px dashed transparent", outlineOffset: 2, borderRadius: 16, display: "flex", flexDirection: "column" }}>
+              <Card style={{ padding: 16, flex: 1 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 600, color: q.color }}>{q.title}</div>
+                    <div style={{ fontSize: 11, color: C.faint }}>{q.sub}</div>
+                  </div>
+                  <Badge color={q.color} bg={q.bg}>{list.filter((t) => !t.done).length}</Badge>
                 </div>
-                <Badge color={q.color} bg={q.bg}>{list.filter((t) => !t.done).length}</Badge>
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {list.length === 0 && <div style={{ fontSize: 12, color: C.faint, padding: "6px 2px" }}>Rien ici.</div>}
-                {list.map((t) => {
-                  const late = t.due && !t.done && t.due < today;
-                  const auto = !t.urgent && isUrgent(t);
-                  return (
-                    <div key={t.id} style={{ display: "flex", gap: 8, alignItems: "flex-start", background: C.sunken, borderRadius: 8, padding: "8px 10px" }}>
-                      <input type="checkbox" checked={!!t.done} onChange={() => save(applyTaskDone(data, t, !t.done))} style={{ marginTop: 3 }} aria-label="Fait" />
-                      <div style={{ flex: 1, fontSize: 12, textDecoration: t.done ? "line-through" : "none", color: t.done ? C.gray : C.ink }}>
-                        {t.clientId && <strong>{clientName(t.clientId)} — </strong>}{t.text}
-                        {t.due && <span style={{ color: late ? C.red : C.gray }}> · {fmtDateFR(t.due)}{late ? " (en retard)" : ""}</span>}
-                        {auto && <span style={{ color: C.orangeText }}> · urgent auto</span>}
-                        {t.recurring && <span style={{ color: C.faint }}> · récurrente</span>}
-                        {t.projectId && <span style={{ color: C.blue }}> · chantier</span>}
-                        {t.sent && <span style={{ color: C.faint }}> · envoyée à Tasks</span>}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {list.length === 0 && <div style={{ fontSize: 12, color: C.faint, padding: "6px 2px" }}>Rien ici.</div>}
+                  {list.map((t) => {
+                    const late = t.due && !t.done && t.due < today;
+                    const auto = !t.urgent && isUrgent(t);
+                    return (
+                      <div key={t.id} draggable onDragStart={(e) => e.dataTransfer.setData("text/plain", t.id)} style={{ background: C.sunken, borderRadius: 8, padding: "8px 10px", cursor: "grab" }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                          <input type="checkbox" checked={!!t.done} onChange={() => toggleDone(t)} style={{ marginTop: 3 }} aria-label="Fait" />
+                          <div style={{ flex: 1, fontSize: 12, textDecoration: t.done ? "line-through" : "none", color: t.done ? C.gray : C.ink }}>
+                            {t.clientId && <strong>{clientName(t.clientId)} — </strong>}{t.text}
+                            {t.due && <span style={{ color: late ? C.red : C.gray }}> · {fmtDateFR(t.due)}{late ? " (en retard)" : ""}</span>}
+                            {auto && <span style={{ color: C.orangeText }}> · urgent auto</span>}
+                            {t.recurring && <span style={{ color: C.faint }}> · récurrente</span>}
+                            {t.projectId && <span style={{ color: C.blue }}> · chantier</span>}
+                            {t.sent && <span style={{ color: C.faint }}> · envoyée à Tasks</span>}
+                          </div>
+                          <button aria-label="Options de la tâche" title="Déplacer, changer l'échéance, supprimer" onClick={() => setMenuId(menuId === t.id ? null : t.id)} style={{ border: "none", background: "transparent", cursor: "pointer", padding: 2 }}>
+                            <MoreHorizontal size={16} color={menuId === t.id ? C.ink : C.gray} />
+                          </button>
+                        </div>
+                        {menuId === t.id && (
+                          <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${C.line}`, display: "flex", flexDirection: "column", gap: 8 }}>
+                            <div style={{ fontSize: 11, color: C.gray }}>Déplacer vers</div>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {QUADRANTS.filter((x) => x.key !== q.key).map((x) => (
+                                <button key={x.key} onClick={() => { moveTo(t, x.key); setMenuId(null); }} style={{ cursor: "pointer", fontFamily: FONT, fontSize: 12, padding: "5px 10px", borderRadius: 999, border: `1px solid ${x.color}`, background: x.bg, color: x.color }}>{x.title}</button>
+                              ))}
+                            </div>
+                            <div style={{ fontSize: 11, color: C.gray }}>Échéance</div>
+                            <DateChips value={t.due} onChange={(v) => patch(t.id, { due: v })} />
+                            <div><Btn small variant="danger" onClick={() => removeTask(t)}><Trash2 size={12} />Supprimer la tâche</Btn></div>
+                          </div>
+                        )}
                       </div>
-                      <button title="Basculer urgent" onClick={() => patch(t.id, { urgent: !t.urgent })} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, color: t.urgent ? C.red : C.faint, fontFamily: FONT }}>U</button>
-                      <button title="Basculer important" onClick={() => patch(t.id, { important: !t.important })} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, color: t.important ? C.blue : C.faint, fontFamily: FONT }}>I</button>
-                      <button aria-label="Supprimer" onClick={() => remove(t.id)} style={{ border: "none", background: "transparent", cursor: "pointer" }}>
-                        <Trash2 size={13} color={C.gray} />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </Card>
+                    );
+                  })}
+                </div>
+              </Card>
+            </div>
           );
         })}
       </div>
       <RecurringCard data={data} save={save} />
     </div>
+  );
+}
+
+/* ============================== RENTABILITÉ PAR CLIENT (calcul partagé) ============================== */
+function clientRates(data, nMonths) {
+  const now = new Date();
+  const monthsList = [];
+  const firstSession = data.sessions.map((s) => (s.date || "").slice(0, 7)).filter(Boolean).sort()[0] || monthKey(now);
+  for (let i = nMonths - 1; i >= 0; i--) {
+    const k = monthKey(new Date(now.getFullYear(), now.getMonth() - i, 1));
+    if (k >= firstSession) monthsList.push(k);
+  }
+  // le mois en cours ne compte qu'au prorata des jours écoulés
+  const weightOf = (m) => (m === monthKey(now) ? now.getDate() / new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() : 1);
+  const minutes = {};
+  data.sessions.filter((s) => s.date && monthsList.includes(s.date.slice(0, 7))).forEach((s) => {
+    const d = Number(s.duration) || 0;
+    const cl = s.clients || [];
+    if (d <= 0 || cl.length === 0) return;
+    const wts = cl.map((x) => ((s.category === "posts" || s.category === "geoposts") && x.count > 0 ? x.count : 1));
+    const sum = wts.reduce((a, b) => a + b, 0);
+    cl.forEach((x, i) => { minutes[x.id] = (minutes[x.id] || 0) + (d * wts[i]) / sum; });
+  });
+  const byId = {};
+  data.clients.forEach((c) => {
+    const active = monthsList.filter((m) => !c.startDate || c.startDate.slice(0, 7) <= m).reduce((a, m) => a + weightOf(m), 0);
+    const hours = (minutes[c.id] || 0) / 60;
+    const revenu = (Number(c.mrr) || 0) * active;
+    byId[c.id] = { hours, revenu, rate: hours > 0 ? revenu / hours : null };
+  });
+  return byId;
+}
+
+/* ============================== FICHE CLIENT : VUE D'ENSEMBLE ============================== */
+function ClientOverview({ client, data, save, notify }) {
+  const [text, setText] = useState("");
+  const tasks = (data.tasks || []).filter((t) => t.clientId === client.id && !t.done).sort((a, b) => (a.due || "9999").localeCompare(b.due || "9999"));
+  const projects = (data.projects || []).filter((p) => p.clientId === client.id);
+  const enc = (data.encaissements || []).filter((e) => e.clientId === client.id && e.month === monthKey(new Date()));
+  const encState = enc.length === 0 ? ["Pas de ligne", C.gray] : enc.every((e) => e.paid) ? ["Payé", C.green] : ["À encaisser", C.orangeText];
+  const r = clientRates(data, 3)[client.id];
+  const addTask = () => {
+    if (!text.trim()) return;
+    const t = { id: uid(), text: text.trim(), clientId: client.id, due: "", urgent: false, important: true, done: false, sent: false, createdAt: new Date().toISOString() };
+    save({ ...data, tasks: [...(data.tasks || []), t] });
+    notify("Tâche ajoutée", (d) => ({ ...d, tasks: (d.tasks || []).filter((x) => x.id !== t.id) }));
+    setText("");
+  };
+  const tile = (label, value, color) => (
+    <div style={{ background: C.card, borderRadius: 10, padding: "8px 10px", flex: 1 }}>
+      <div style={{ fontSize: 10, color: C.gray }}>{label}</div>
+      <div style={{ fontSize: 14, fontWeight: 600, color: color || C.ink }}>{value}</div>
+    </div>
+  );
+  return (
+    <div style={{ background: C.sunken, borderRadius: 12, padding: 12, marginBottom: 18, display: "flex", flexDirection: "column", gap: 12 }}>
+      <div style={{ fontSize: 12, fontWeight: 600, color: C.ink }}>Vue d'ensemble</div>
+      <div style={{ display: "flex", gap: 8 }}>
+        {tile("Encaissement du mois", encState[0], encState[1])}
+        {tile("Rentabilité (3 mois)", r && r.rate ? `${euro1(r.rate)}/h` : "—")}
+        {tile("Tâches ouvertes", String(tasks.length), tasks.length ? C.ink : C.gray)}
+      </div>
+      {projects.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {projects.map((p) => (
+            <div key={p.id}>
+              <div style={{ fontSize: 12, color: C.ink2, marginBottom: 4 }}>{p.title}{nextStep(p) ? <span style={{ color: C.gray }}> · prochaine : {nextStep(p).label}</span> : <span style={{ color: C.green }}> · terminé</span>}</div>
+              <ProgressBar project={p} />
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {tasks.slice(0, 5).map((t) => (
+          <label key={t.id} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, background: C.card, borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>
+            <input type="checkbox" checked={false} onChange={() => { save(applyTaskDone(data, t, true)); notify("Tâche terminée", (d) => applyTaskDone(d, t, false)); }} />
+            <span style={{ flex: 1 }}>{t.text}</span>
+            {t.due && <span style={{ color: t.due < localISO() ? C.red : C.gray, fontSize: 11 }}>{fmtDateFR(t.due)}</span>}
+          </label>
+        ))}
+        {tasks.length > 5 && <div style={{ fontSize: 11, color: C.faint }}>+ {tasks.length - 5} autre(s) dans l'onglet Tâches</div>}
+        <div style={{ display: "flex", gap: 8 }}>
+          <input style={{ ...inputStyle, flex: 1, fontSize: 12 }} placeholder={`Ajouter une tâche pour ${shortName(client)}`} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addTask()} />
+          <Btn small onClick={addTask}><Plus size={12} /></Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================== FOCUS DU JOUR ============================== */
+function FocusCard({ data, save, notify, onNavigate }) {
+  const open = (data.tasks || []).filter((t) => !t.done);
+  const score = (t) => (isUrgent(t) && t.important ? 0 : t.important ? 1 : isUrgent(t) ? 2 : 3);
+  const top = [...open].sort((a, b) => score(a) - score(b) || (a.due || "9999").localeCompare(b.due || "9999")).slice(0, 3);
+  const today = localISO();
+  return (
+    <Card>
+      <SectionTitle right={<Btn small variant="ghost" onClick={() => onNavigate("taches")}>Toutes les tâches ({open.length})<ChevronRight size={13} /></Btn>}>Focus du jour</SectionTitle>
+      {top.length === 0 ? (
+        <div style={{ fontSize: 13, color: C.gray }}>Aucune tâche en cours. Le bouton « + » en bas à droite en ajoute une en deux gestes.</div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {top.map((t) => {
+            const q = quadrantOf(t);
+            const cl = data.clients.find((c) => c.id === t.clientId);
+            return (
+              <label key={t.id} style={{ display: "flex", gap: 10, alignItems: "center", background: C.sunken, borderRadius: 10, padding: "10px 12px", cursor: "pointer", borderLeft: `4px solid ${q.color}` }}>
+                <input type="checkbox" checked={false} aria-label="Fait" onChange={() => { save(applyTaskDone(data, t, true)); notify("Tâche terminée", (d) => applyTaskDone(d, t, false)); }} />
+                <span style={{ flex: 1, fontSize: 14 }}>{cl && <b>{shortName(cl)} — </b>}{t.text}</span>
+                {t.due && <span style={{ fontSize: 12, color: t.due < today ? C.red : C.gray }}>{t.due < today ? "en retard · " : ""}{fmtDateFR(t.due)}</span>}
+              </label>
+            );
+          })}
+        </div>
+      )}
+    </Card>
   );
 }
 
@@ -2184,32 +2426,11 @@ function SimulateurVL({ data, save, computed }) {
 
 function RentabiliteCard({ data, computed }) {
   const [win, setWin] = useState("3");
-  const now = new Date();
   const nMonths = win === "1" ? 1 : win === "3" ? 3 : 6;
-  const monthsList = [];
-  const firstSession = data.sessions.map((s) => (s.date || "").slice(0, 7)).filter(Boolean).sort()[0] || monthKey(now);
-  for (let i = nMonths - 1; i >= 0; i--) {
-    const k = monthKey(new Date(now.getFullYear(), now.getMonth() - i, 1));
-    if (k >= firstSession) monthsList.push(k);
-  }
-  // le mois en cours ne compte qu'au prorata des jours écoulés
-  const weightOf = (m) => (m === monthKey(now) ? now.getDate() / new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() : 1);
-  const minutes = {};
-  data.sessions.filter((s) => s.date && monthsList.includes(s.date.slice(0, 7))).forEach((s) => {
-    const d = Number(s.duration) || 0;
-    const cl = s.clients || [];
-    if (d <= 0 || cl.length === 0) return;
-    const wts = cl.map((x) => ((s.category === "posts" || s.category === "geoposts") && x.count > 0 ? x.count : 1));
-    const sum = wts.reduce((a, b) => a + b, 0);
-    cl.forEach((x, i) => { minutes[x.id] = (minutes[x.id] || 0) + (d * wts[i]) / sum; });
-  });
+  const byId = clientRates(data, nMonths);
   const [s0, s1, s2] = data.settings.tjmSeuils;
-  const rows = (computed.activeClients || []).map((c) => {
-    const active = monthsList.filter((m) => !c.startDate || c.startDate.slice(0, 7) <= m).reduce((a, m) => a + weightOf(m), 0);
-    const hours = (minutes[c.id] || 0) / 60;
-    const revenu = (Number(c.mrr) || 0) * active;
-    return { c, hours, revenu, rate: hours > 0 ? revenu / hours : null };
-  }).filter((r) => r.revenu > 0).sort((a, b) => (a.rate ?? Infinity) - (b.rate ?? Infinity));
+  const rows = (computed.activeClients || []).map((c) => ({ c, ...byId[c.id] }))
+    .filter((r) => r.revenu > 0).sort((a, b) => (a.rate ?? Infinity) - (b.rate ?? Infinity));
   const noTime = rows.filter((r) => r.rate === null).length;
   const maxRate = Math.max(1, ...rows.map((r) => r.rate || 0));
   return (
@@ -2349,7 +2570,7 @@ function RevueCard({ data, computed, onNavigate }) {
     { show: impayes.length > 0, title: `À encaisser (${impayes.length}) · ${euro(impayes.reduce((s, e) => s + (Number(e.amount) || 0), 0))}`, go: "finances",
       items: impayes.slice(0, 5).map((e) => `${shortName(data.clients.find((c) => c.id === e.clientId)) || e.label || "Sans client"} — ${euro(e.amount)} (${monthLabel(e.month)})`) },
     { show: chantiers.length > 0, title: `Chantiers en cours (${chantiers.length})`, go: "clients",
-      items: chantiers.slice(0, 5).map((p) => `${shortName(data.clients.find((c) => c.id === p.clientId)) || "Sans client"} — ${p.title} : ${projectPct(p)} % (prochaine : ${nextStep(p).label})`) },
+      items: chantiers.slice(0, 5).map((p) => `${shortName(data.clients.find((c) => c.id === p.clientId)) || "Sans client"} — ${p.title} : ${projectPct(p)} % (prochaine : ${nextStep(p).label})${projectState(p).late ? " — en retard" : ""}`) },
     { show: relances.length > 0, title: `Relances prospects (${relances.length})`, go: "clients",
       items: relances.map((c) => `${shortName(c)} — ${stageOf(c).label}, relance prévue le ${fmtDateFR(c.relanceDate)}`) },
     { show: dormants.length > 0, title: `Clients sans activité depuis plus de ${DORMANT_DAYS} jours (${dormants.length})`, go: "temps",
@@ -2443,27 +2664,50 @@ function ProgressBar({ project }) {
   );
 }
 
-function ProjetsCard({ data, save }) {
+// État d'un chantier par rapport à sa date cible
+function projectState(p) {
+  const pct = projectPct(p);
+  if (!p.targetDate || pct >= 100) return { late: false, risk: false, days: 0 };
+  const today = localISO();
+  const over = Math.round((new Date(`${today}T12:00:00`) - new Date(`${p.targetDate}T12:00:00`)) / 86400000);
+  return { late: over > 0, risk: over <= 0 && over >= -3 && pct < 67, days: over };
+}
+
+function ProjetsCard({ data, save, notify, focus }) {
   const projects = data.projects || [];
   const [clientId, setClientId] = useState("");
   const [tpl, setTpl] = useState("site");
   const [title, setTitle] = useState("");
   const [hideDone, setHideDone] = useState(false);
   const [newStep, setNewStep] = useState({});
+  const [openIds, setOpenIds] = useState([]);
   const setProjects = (next) => save({ ...data, projects: next });
   const patchProject = (id, fn) => setProjects(projects.map((p) => (p.id === id ? fn(p) : p)));
   const clients = data.clients.filter((c) => c.status === "actif" || c.status === "prospect");
 
+  // ouverture directe d'un chantier depuis la bande du haut
+  useEffect(() => {
+    if (!focus) return undefined;
+    setOpenIds((ids) => (ids.includes(focus.id) ? ids : [...ids, focus.id]));
+    const t = setTimeout(() => { const el = document.getElementById(`proj-${focus.id}`); if (el) el.scrollIntoView({ behavior: "smooth", block: "center" }); }, 80);
+    return () => clearTimeout(t);
+  }, [focus]);
+
   const create = () => {
     const t = PROJECT_TEMPLATES.find((x) => x.key === tpl);
     const np = {
-      id: uid(), clientId: clientId || null, title: title.trim() || t.label, createdAt: new Date().toISOString(),
+      id: uid(), clientId: clientId || null, title: title.trim() || t.label, createdAt: new Date().toISOString(), targetDate: "",
       steps: t.steps.map(([label, weight]) => ({ id: uid(), label, weight, done: false, doneDate: "" })),
     };
     save(ensureStepTask({ ...data, projects: [...projects, np] }, np.id));
     setTitle("");
+    setOpenIds((ids) => [...ids, np.id]);
   };
-  const toggle = (p, sid) => save(applyStepDone(data, p.id, sid, !p.steps.find((x) => x.id === sid).done));
+  const toggle = (p, sid) => {
+    const done = !p.steps.find((x) => x.id === sid).done;
+    save(applyStepDone(data, p.id, sid, done));
+    if (done) notify("Étape terminée", (d) => applyStepDone(d, p.id, sid, false));
+  };
   const addStep = (p) => {
     const label = (newStep[p.id] || "").trim();
     if (!label) return;
@@ -2488,16 +2732,28 @@ function ProjetsCard({ data, save }) {
           const cl = data.clients.find((c) => c.id === p.clientId);
           const nx = nextStep(p);
           const pct = projectPct(p);
+          const st = projectState(p);
           return (
-            <details key={p.id} style={{ background: C.sunken, borderRadius: 10, padding: "10px 12px", borderLeft: `4px solid ${pct === 0 ? C.line : pctColor(pct)}` }}>
+            <details key={p.id} id={`proj-${p.id}`} open={openIds.includes(p.id)}
+              onToggle={(e) => { const o = e.currentTarget.open; setOpenIds((ids) => (o ? (ids.includes(p.id) ? ids : [...ids, p.id]) : ids.filter((i) => i !== p.id))); }}
+              style={{ background: C.sunken, borderRadius: 10, padding: "10px 12px", borderLeft: `4px solid ${st.late ? C.zRed : pct === 0 ? C.line : pctColor(pct)}` }}>
               <summary style={{ cursor: "pointer", listStyle: "none" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", fontSize: 13, marginBottom: 6 }}>
                   <span><b>{cl ? shortName(cl) : "Sans client"}</b> <span style={{ color: C.gray }}>· {p.title}</span></span>
                   <span style={{ fontSize: 12, color: pct === 100 ? C.green : C.gray }}>{pct === 100 ? "✓ Terminé" : nx ? `Prochaine étape : ${nx.label}` : "Aucune étape"}</span>
                 </div>
                 <ProgressBar project={p} />
+                {p.targetDate && pct < 100 && (
+                  <div style={{ marginTop: 6, fontSize: 11, fontWeight: 600, color: st.late ? C.red : st.risk ? C.orangeText : C.gray }}>
+                    {st.late ? `En retard de ${st.days} j (cible ${fmtDateFR(p.targetDate)})` : st.risk ? `À risque : cible dans ${-st.days} j (${fmtDateFR(p.targetDate)})` : `Cible : ${fmtDateFR(p.targetDate)}`}
+                  </div>
+                )}
               </summary>
               <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: 12, color: C.gray }}>
+                  Date cible
+                  <DateChips value={p.targetDate} onChange={(v) => patchProject(p.id, (q) => ({ ...q, targetDate: v }))} />
+                </div>
                 {p.steps.map((x) => (
                   <div key={x.id} style={{ display: "flex", gap: 8, alignItems: "center", background: C.card, borderRadius: 8, padding: "6px 10px" }}>
                     <input type="checkbox" checked={!!x.done} onChange={() => toggle(p, x.id)} aria-label="Étape terminée" />
@@ -2573,8 +2829,8 @@ function ProgressStrip({ data, onNavigate }) {
           const v = projectPct(p);
           const cl = data.clients.find((c) => c.id === p.clientId);
           return (
-            <button key={p.id} onClick={() => onNavigate("clients")} style={{ ...chip, display: "flex", alignItems: "center", gap: 7, flex: "none" }} title={`${p.title} · prochaine étape : ${nextStep(p).label}`}>
-              <span style={{ fontSize: 12, color: C.ink2 }}>{cl ? shortName(cl) : p.title}</span>
+            <button key={p.id} onClick={() => onNavigate("clients", p.id)} style={{ ...chip, display: "flex", alignItems: "center", gap: 7, flex: "none" }} title={`${p.title} · prochaine étape : ${nextStep(p).label}`}>
+              <span style={{ fontSize: 12, color: C.ink2 }}>{projectState(p).late && <span title="En retard sur la date cible" style={{ color: C.red }}>⚠ </span>}{cl ? shortName(cl) : p.title}</span>
               <span style={{ width: 44, height: 8, background: C.line, borderRadius: 4, overflow: "hidden", display: "inline-block" }}>
                 <span style={{ display: "block", width: `${v}%`, height: 8, background: pctColor(v === 0 ? 1 : v), borderRadius: 4, transition: "width .3s" }} />
               </span>
@@ -2818,6 +3074,27 @@ export default function VulpixPilotage() {
   const [lastExport, setLastExport] = useState(() => getLastExport());
   const computed = useComputed(data);
 
+  // Message d'annulation (« Tâche terminée · Annuler ») et ouverture directe d'un chantier
+  const dataRef = useRef(null);
+  dataRef.current = data;
+  const [toast, setToast] = useState(null);
+  const toastTimer = useRef(null);
+  const notify = useCallback((msg, undoFn) => {
+    clearTimeout(toastTimer.current);
+    setToast({ msg, undoFn });
+    toastTimer.current = setTimeout(() => setToast(null), 6500);
+  }, []);
+  const undoToast = () => {
+    if (toast && toast.undoFn && dataRef.current) save(toast.undoFn(dataRef.current));
+    clearTimeout(toastTimer.current);
+    setToast(null);
+  };
+  const [focusProject, setFocusProject] = useState(null);
+  const goTo = (t, projectId) => {
+    setTab(t);
+    if (projectId) setFocusProject({ id: projectId, n: Date.now() });
+  };
+
   // Fige automatiquement le MRR du mois en cours dans l'historique.
   // Au changement de mois, la dernière valeur du mois précédent reste figée.
   useEffect(() => {
@@ -2869,9 +3146,13 @@ export default function VulpixPilotage() {
         .vx-btn { transition: filter .15s, background .15s; }
         .vx-btn:hover { filter: brightness(0.94); }
         .vx-bottomnav { display: none; }
+        .vx-fab { position: fixed; right: 20px; bottom: 24px; z-index: 35; }
+        .vx-toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: 24px; z-index: 60; }
         @media (max-width: 640px) {
           .vx-topnav { display: none !important; }
           .vx-bottomnav { display: flex; }
+          .vx-fab { right: 16px; bottom: calc(80px + env(safe-area-inset-bottom)); }
+          .vx-toast { bottom: calc(144px + env(safe-area-inset-bottom)); }
           .vx-main { padding-bottom: 96px !important; }
           .vx-stats { grid-template-columns: repeat(2, 1fr) !important; }
           .vx-stat:nth-child(3) { border-left: none !important; }
@@ -2911,7 +3192,7 @@ export default function VulpixPilotage() {
             })}
           </nav>
         </header>
-        <ProgressStrip data={data} onNavigate={setTab} />
+        <ProgressStrip data={data} onNavigate={goTo} />
 
         {error && (
           <div role="alert" style={{ background: C.redBg, borderRadius: 12, padding: "11px 14px", marginBottom: 16, fontSize: 13, color: C.red }}>
@@ -2931,16 +3212,16 @@ export default function VulpixPilotage() {
           </div>
         )}
 
-        {tab === "dashboard" && <DashboardTab data={data} computed={computed} recos={recos} onToggleReminder={toggleReminder} onNavigate={setTab} />}
+        {tab === "dashboard" && <DashboardTab data={data} computed={computed} recos={recos} onToggleReminder={toggleReminder} onNavigate={goTo} save={save} notify={notify} />}
         {tab === "clients" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-            <ProjetsCard data={data} save={save} />
+            <ProjetsCard data={data} save={save} notify={notify} focus={focusProject} />
             <PipelineCard data={data} save={save} computed={computed} />
-            <ClientsTab data={data} save={save} />
+            <ClientsTab data={data} save={save} notify={notify} />
           </div>
         )}
         {tab === "temps" && <TempsTab data={data} save={save} computed={computed} />}
-        {tab === "taches" && <TachesTab data={data} save={save} />}
+        {tab === "taches" && <TachesTab data={data} save={save} notify={notify} />}
         {tab === "finances" && <FinancesTab data={data} save={save} computed={computed} />}
         {tab === "reglages" && <ReglagesTab data={data} save={save} lastExport={lastExport} onBackup={backupNow} />}
       </div>
@@ -2965,6 +3246,9 @@ export default function VulpixPilotage() {
           );
         })}
       </nav>
+
+      <QuickAddFab data={data} save={save} notify={notify} />
+      <Toast toast={toast} onUndo={undoToast} onClose={() => setToast(null)} />
     </div>
   );
 }
