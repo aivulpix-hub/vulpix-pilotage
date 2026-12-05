@@ -1820,12 +1820,13 @@ function TachesTab({ data, save }) {
                   const auto = !t.urgent && isUrgent(t);
                   return (
                     <div key={t.id} style={{ display: "flex", gap: 8, alignItems: "flex-start", background: C.sunken, borderRadius: 8, padding: "8px 10px" }}>
-                      <input type="checkbox" checked={!!t.done} onChange={() => patch(t.id, { done: !t.done })} style={{ marginTop: 3 }} aria-label="Fait" />
+                      <input type="checkbox" checked={!!t.done} onChange={() => save(applyTaskDone(data, t, !t.done))} style={{ marginTop: 3 }} aria-label="Fait" />
                       <div style={{ flex: 1, fontSize: 12, textDecoration: t.done ? "line-through" : "none", color: t.done ? C.gray : C.ink }}>
                         {t.clientId && <strong>{clientName(t.clientId)} — </strong>}{t.text}
                         {t.due && <span style={{ color: late ? C.red : C.gray }}> · {fmtDateFR(t.due)}{late ? " (en retard)" : ""}</span>}
                         {auto && <span style={{ color: C.orangeText }}> · urgent auto</span>}
                         {t.recurring && <span style={{ color: C.faint }}> · récurrente</span>}
+                        {t.projectId && <span style={{ color: C.blue }}> · chantier</span>}
                         {t.sent && <span style={{ color: C.faint }}> · envoyée à Tasks</span>}
                       </div>
                       <button title="Basculer urgent" onClick={() => patch(t.id, { urgent: !t.urgent })} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 11, color: t.urgent ? C.red : C.faint, fontFamily: FONT }}>U</button>
@@ -2398,6 +2399,34 @@ const pctColor = (pct) => (pct >= 100 ? C.zGreen : pct >= 67 ? "#F2C230" : pct >
 const pctText = (pct) => (pct >= 100 ? C.green : pct >= 67 ? "#8A6500" : pct >= 34 ? C.orangeText : C.red);
 const nextStep = (p) => (p.steps || []).find((x) => !x.done);
 
+// Liaison chantier <-> tâches : la tâche de la prochaine étape existe dans la matrice, cocher l'une coche l'autre.
+function ensureStepTask(data, pid, sid) {
+  const p = (data.projects || []).find((x) => x.id === pid);
+  if (!p) return data;
+  const st = sid ? p.steps.find((x) => x.id === sid) : nextStep(p);
+  if (!st || st.done) return data;
+  if ((data.tasks || []).some((t) => t.id === st.taskId && !t.done)) return data;
+  const t = { id: uid(), text: `${p.title} : ${st.label}`, clientId: p.clientId || null, due: "", urgent: false, important: true, done: false, sent: false, createdAt: new Date().toISOString(), projectId: p.id, stepId: st.id };
+  return {
+    ...data,
+    tasks: [...(data.tasks || []), t],
+    projects: data.projects.map((q) => (q.id !== pid ? q : { ...q, steps: q.steps.map((x) => (x.id === st.id ? { ...x, taskId: t.id } : x)) })),
+  };
+}
+function applyStepDone(data, pid, sid, done) {
+  let d = { ...data, projects: data.projects.map((p) => (p.id !== pid ? p : { ...p, steps: p.steps.map((x) => (x.id !== sid ? x : { ...x, done, doneDate: done ? localISO() : "" })) })) };
+  const st = d.projects.find((p) => p.id === pid).steps.find((x) => x.id === sid);
+  if (st.taskId) d = { ...d, tasks: (d.tasks || []).map((t) => (t.id === st.taskId ? { ...t, done, doneDate: done ? localISO() : "" } : t)) };
+  return done ? ensureStepTask(d, pid) : d;
+}
+function applyTaskDone(data, task, done) {
+  if (task.projectId && task.stepId && (data.projects || []).some((p) => p.id === task.projectId)) {
+    const d = applyStepDone(data, task.projectId, task.stepId, done);
+    return { ...d, tasks: d.tasks.map((t) => (t.id === task.id ? { ...t, done, doneDate: done ? localISO() : "" } : t)) };
+  }
+  return { ...data, tasks: (data.tasks || []).map((t) => (t.id === task.id ? { ...t, done, doneDate: done ? localISO() : "" } : t)) };
+}
+
 function ProgressBar({ project }) {
   const tot = project.steps.reduce((s, x) => s + (Number(x.weight) || 0), 0) || 1;
   const pct = projectPct(project);
@@ -2427,13 +2456,14 @@ function ProjetsCard({ data, save }) {
 
   const create = () => {
     const t = PROJECT_TEMPLATES.find((x) => x.key === tpl);
-    setProjects([...projects, {
+    const np = {
       id: uid(), clientId: clientId || null, title: title.trim() || t.label, createdAt: new Date().toISOString(),
       steps: t.steps.map(([label, weight]) => ({ id: uid(), label, weight, done: false, doneDate: "" })),
-    }]);
+    };
+    save(ensureStepTask({ ...data, projects: [...projects, np] }, np.id));
     setTitle("");
   };
-  const toggle = (p, sid) => patchProject(p.id, (q) => ({ ...q, steps: q.steps.map((x) => (x.id === sid ? { ...x, done: !x.done, doneDate: !x.done ? localISO() : "" } : x)) }));
+  const toggle = (p, sid) => save(applyStepDone(data, p.id, sid, !p.steps.find((x) => x.id === sid).done));
   const addStep = (p) => {
     const label = (newStep[p.id] || "").trim();
     if (!label) return;
@@ -2474,6 +2504,9 @@ function ProjetsCard({ data, save }) {
                     <input style={{ ...inputStyle, flex: 1, fontSize: 12, padding: "4px 8px", border: "none", background: "transparent", textDecoration: x.done ? "line-through" : "none", color: x.done ? C.gray : C.ink }}
                       value={x.label} onChange={(e) => patchProject(p.id, (q) => ({ ...q, steps: q.steps.map((s) => (s.id === x.id ? { ...s, label: e.target.value } : s)) }))} />
                     {x.done && x.doneDate && <span style={{ fontSize: 11, color: C.faint }}>{fmtDateFR(x.doneDate)}</span>}
+                    {!x.done && ((data.tasks || []).some((t) => t.id === x.taskId && !t.done)
+                      ? <span style={{ fontSize: 11, color: C.blue }} title="Cette étape est dans la matrice des tâches">tâche liée</span>
+                      : <button onClick={() => save(ensureStepTask(data, p.id, x.id))} style={{ border: `1px solid ${C.line}`, background: C.card, borderRadius: 8, fontSize: 11, color: C.gray, padding: "2px 8px", cursor: "pointer", fontFamily: FONT }}>+ Tâche</button>)}
                     <input type="number" min={1} style={{ ...inputStyle, width: 58, fontSize: 12, padding: "4px 6px" }} value={x.weight}
                       onChange={(e) => patchProject(p.id, (q) => ({ ...q, steps: q.steps.map((s) => (s.id === x.id ? { ...s, weight: parseFloat(e.target.value) || 0 } : s)) }))} aria-label="Poids de l'étape (%)" title="Poids de l'étape" />
                     <button aria-label="Supprimer l'étape" onClick={() => patchProject(p.id, (q) => ({ ...q, steps: q.steps.filter((s) => s.id !== x.id) }))} style={{ border: "none", background: "transparent", cursor: "pointer" }}><X size={13} color={C.gray} /></button>
@@ -2482,7 +2515,7 @@ function ProjetsCard({ data, save }) {
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <input style={{ ...inputStyle, flex: "1 1 180px", fontSize: 12 }} placeholder="Ajouter une étape" value={newStep[p.id] || ""} onChange={(e) => setNewStep({ ...newStep, [p.id]: e.target.value })} onKeyDown={(e) => e.key === "Enter" && addStep(p)} />
                   <Btn small variant="ghost" onClick={() => addStep(p)}><Plus size={12} />Étape</Btn>
-                  <Btn small variant="danger" onClick={() => setProjects(projects.filter((x) => x.id !== p.id))}><Trash2 size={12} />Supprimer le chantier</Btn>
+                  <Btn small variant="danger" onClick={() => save({ ...data, projects: projects.filter((x) => x.id !== p.id), tasks: (data.tasks || []).filter((t) => !(t.projectId === p.id && !t.done)) })}><Trash2 size={12} />Supprimer le chantier</Btn>
                 </div>
                 <div style={{ fontSize: 11, color: C.faint }}>Le poids de chaque étape sert au calcul : la barre vaut la somme des poids des étapes cochées, rapportée au total.</div>
               </div>
@@ -2507,6 +2540,50 @@ function ProjetsCard({ data, save }) {
         <Btn small onClick={create}><Plus size={12} />Créer le chantier</Btn>
       </div>
     </Card>
+  );
+}
+
+/* ============================== BANDE D'AVANCEMENT (TOUJOURS VISIBLE) ============================== */
+function ProgressStrip({ data, onNavigate }) {
+  const tasks = data.tasks || [];
+  const weekStart = addDaysISO(localISO(), -6);
+  const open = tasks.filter((t) => !t.done);
+  const doneWeek = tasks.filter((t) => t.done && t.doneDate && t.doneDate >= weekStart).length;
+  const total = open.length + doneWeek;
+  const pct = total ? Math.round((doneWeek / total) * 100) : 0;
+  const urgent = open.filter((t) => isUrgent(t) && t.important).length;
+  const late = open.filter((t) => t.due && t.due < localISO()).length;
+  const chantiers = (data.projects || []).filter((p) => nextStep(p)).sort((a, b) => projectPct(a) - projectPct(b));
+  if (total === 0 && chantiers.length === 0) return null;
+  const chip = { border: "none", cursor: "pointer", fontFamily: FONT, background: "transparent", padding: 0, textAlign: "left" };
+  return (
+    <div style={{ position: "sticky", top: 0, zIndex: 30, background: "rgba(241,242,244,0.94)", backdropFilter: "blur(10px)", WebkitBackdropFilter: "blur(10px)", margin: "0 -20px 16px", padding: "8px 20px", borderBottom: `1px solid ${C.line}` }}>
+      <div style={{ display: "flex", gap: 18, alignItems: "center", overflowX: "auto", whiteSpace: "nowrap" }}>
+        <button onClick={() => onNavigate("taches")} style={{ ...chip, display: "flex", alignItems: "center", gap: 8, flex: "none" }} title="Ouvrir les tâches">
+          <span style={{ fontSize: 12, color: C.gray }}>Tâches de la semaine</span>
+          <span style={{ width: 70, height: 8, background: C.line, borderRadius: 4, overflow: "hidden", display: "inline-block" }}>
+            <span style={{ display: "block", width: `${pct}%`, height: 8, background: total ? pctColor(pct === 0 ? 1 : pct) : C.line, borderRadius: 4, transition: "width .3s" }} />
+          </span>
+          <b style={{ fontSize: 12, color: C.ink }}>{doneWeek}/{total}</b>
+          {urgent > 0 && <span style={{ fontSize: 11, fontWeight: 600, color: C.red, background: C.redBg, borderRadius: 999, padding: "1px 7px" }}>{urgent} urgente{urgent > 1 ? "s" : ""}</span>}
+          {late > 0 && <span style={{ fontSize: 11, fontWeight: 600, color: C.orangeText, background: C.orangeBg, borderRadius: 999, padding: "1px 7px" }}>{late} en retard</span>}
+        </button>
+        {chantiers.length > 0 && <span style={{ width: 1, height: 16, background: C.line, flex: "none" }} />}
+        {chantiers.map((p) => {
+          const v = projectPct(p);
+          const cl = data.clients.find((c) => c.id === p.clientId);
+          return (
+            <button key={p.id} onClick={() => onNavigate("clients")} style={{ ...chip, display: "flex", alignItems: "center", gap: 7, flex: "none" }} title={`${p.title} · prochaine étape : ${nextStep(p).label}`}>
+              <span style={{ fontSize: 12, color: C.ink2 }}>{cl ? shortName(cl) : p.title}</span>
+              <span style={{ width: 44, height: 8, background: C.line, borderRadius: 4, overflow: "hidden", display: "inline-block" }}>
+                <span style={{ display: "block", width: `${v}%`, height: 8, background: pctColor(v === 0 ? 1 : v), borderRadius: 4, transition: "width .3s" }} />
+              </span>
+              <b style={{ fontSize: 12, color: v === 0 ? C.gray : pctText(v) }}>{v} %</b>
+            </button>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -2834,6 +2911,7 @@ export default function VulpixPilotage() {
             })}
           </nav>
         </header>
+        <ProgressStrip data={data} onNavigate={setTab} />
 
         {error && (
           <div role="alert" style={{ background: C.redBg, borderRadius: 12, padding: "11px 14px", marginBottom: 16, fontSize: 13, color: C.red }}>
